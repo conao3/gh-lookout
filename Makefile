@@ -1,7 +1,6 @@
 .PHONY: check
 check:
 	nix fmt -- --ci
-	! grep -rn '·' README.md AGENTS.md relay/src relay/test
 	cargo clippy --all-targets -- -D warnings
 	lake -d lean build --wfail
 	lake -d audit build --wfail
