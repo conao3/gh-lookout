@@ -1,0 +1,88 @@
+# gh-lookout
+
+gh-lookout receives GitHub webhooks in one place and wakes the agents and scripts that wait for CI. Instead of every agent polling the GitHub API with `gh run watch`, one daemon (`gh lookout serve`) receives the `workflow_run` webhooks of a GitHub App, keeps the CI state of each commit, and runs the commands you configure. Agents wait on the daemon with `gh lookout wait`, so waiting makes no GitHub API requests.
+
+The daemon calls the GitHub API only when it starts: it fetches the workflow runs that finished while it was stopped.
+
+## Install
+
+gh-lookout is a [GitHub CLI](https://cli.github.com/) extension.
+
+```sh
+gh extension install conao3/gh-lookout
+```
+
+With Nix:
+
+```sh
+nix run github:conao3/gh-lookout -- --help
+```
+
+## Set up
+
+1. Create a GitHub App (Settings → Developer settings → GitHub Apps → New GitHub App):
+   - Webhook URL: the public URL of the daemon, ending in `/github` (for example `https://<machine>.<tailnet>.ts.net:10000/github` with Tailscale Funnel).
+   - Webhook secret: a random string; save it to a file readable only by you.
+   - Repository permissions: Actions (read-only), Metadata (read-only).
+   - Subscribe to events: Workflow run.
+2. Install the App on the accounts and organizations whose repositories you want to watch.
+3. Write `~/.config/gh-lookout/config.toml` (see below) and run `gh lookout serve`.
+4. Make the daemon reachable from GitHub. With Tailscale Funnel: `tailscale funnel --https=10000 --bg http://127.0.0.1:8765`.
+
+## Configuration
+
+```toml
+[server]
+listen = "127.0.0.1:8765"                      # where GitHub's webhooks arrive (POST /github)
+# socket = "$XDG_RUNTIME_DIR/gh-lookout.sock"  # where `wait` and `status` connect
+# database = "~/.local/state/gh-lookout/state.sqlite3"
+
+[github]
+webhook_secret_file = "/run/secrets/gh-lookout-webhook-secret"
+# token_command = ["gh", "auth", "token"]      # token for the catch-up at startup
+
+[wait]
+# settle_seconds = 30   # a commit is done when no run started for this long after the last one finished
+# no_ci_seconds = 120   # a commit with no run at all after this long has no CI
+
+[[hook]]
+when = { event = "commit_completed" }
+run = ["agmsg", "send", "{repo} {sha_short} {conclusion} {url}"]
+
+[[hook]]
+when = { event = "run_completed", conclusion = ["failure", "timed_out"], repo = "conao3/*" }
+run = ["notify-send", "{repo}: {workflow} failed", "{url}"]
+```
+
+A hook runs its command, without a shell, when its `when` matches:
+
+| Key | Matches |
+|---|---|
+| `event` | `run_completed` (one workflow run finished) or `commit_completed` (every workflow run of a commit finished) |
+| `repo` | `owner/repo`, `owner/*` or `*` |
+| `branch`, `workflow` | exact name |
+| `conclusion` | any of the listed conclusions; an empty list matches all |
+
+In the command, `{event}`, `{repo}`, `{sha}`, `{sha_short}`, `{branch}`, `{workflow}`, `{conclusion}` and `{url}` are replaced with their values, and the same values are in the environment as `LOOKOUT_EVENT`, `LOOKOUT_REPO` and so on. For `commit_completed`, `{conclusion}` is `success` or `failure`, and `{workflow}` and `{url}` are those of a failed run, if any.
+
+## Usage
+
+```sh
+gh lookout wait conao3/gh-lookout "$(git rev-parse HEAD)"
+gh lookout status
+gh lookout status conao3/gh-lookout
+```
+
+`gh lookout wait` exits with 0 when every workflow run of the commit succeeded, 1 when one failed, 2 on timeout (`--timeout`, 1800 seconds by default), and 3 when the commit has no CI. `--json` prints the runs as JSON.
+
+## Development
+
+The decisions (which attempts of a run count, when a commit's CI is finished, whether a hook matches) are written in Lean in `src/model.rs`, proved, and turned into Rust with [leanfran](https://github.com/conao3/lean-leanfran). `audit/` checks with [leanassay](https://github.com/conao3/lean-leanassay) that the theorems reject broken versions of these functions.
+
+```sh
+nix develop --command make check
+```
+
+## License
+
+Apache-2.0

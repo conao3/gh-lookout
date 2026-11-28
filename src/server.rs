@@ -1,0 +1,229 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::post;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+
+use crate::engine::{CommitState, Engine, Outcome, now};
+use crate::store::RunRecord;
+use crate::{github, signature};
+
+pub struct Secrets {
+    pub github: Vec<u8>,
+    pub relay: Option<Vec<u8>>,
+}
+
+#[derive(Clone)]
+struct AppState {
+    engine: Arc<Engine>,
+    secrets: Arc<Secrets>,
+}
+
+/// A run forwarded by the relay.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RelayDelivery {
+    pub delivery: String,
+    pub run: RunRecord,
+    #[serde(default)]
+    pub delayed: bool,
+    #[serde(default)]
+    pub notice: Option<String>,
+}
+
+pub fn router(engine: Arc<Engine>, secrets: Arc<Secrets>) -> Router {
+    Router::new()
+        .route("/github", post(github_webhook))
+        .route("/relay", post(relay_webhook))
+        .with_state(AppState { engine, secrets })
+}
+
+fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+async fn github_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> StatusCode {
+    let Some(sig) = header(&headers, "x-hub-signature-256") else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    if !signature::verify(&state.secrets.github, &body, sig) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let delivery = header(&headers, "x-github-delivery")
+        .unwrap_or_default()
+        .to_string();
+    match state.engine.store.first_delivery(&delivery, now()) {
+        Ok(true) => {}
+        Ok(false) => return StatusCode::ACCEPTED,
+        Err(err) => {
+            tracing::error!("recording the delivery failed: {err:#}");
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
+    }
+    if header(&headers, "x-github-event") != Some("workflow_run") {
+        return StatusCode::ACCEPTED;
+    }
+    match github::parse_workflow_run(&body) {
+        Ok(run) => {
+            let engine = Arc::clone(&state.engine);
+            tokio::spawn(async move {
+                if let Err(err) = engine.ingest(run).await {
+                    tracing::error!("ingesting a run failed: {err:#}");
+                }
+            });
+            StatusCode::ACCEPTED
+        }
+        Err(err) => {
+            tracing::warn!("{err:#}");
+            StatusCode::BAD_REQUEST
+        }
+    }
+}
+
+async fn relay_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> StatusCode {
+    let Some(secret) = state.secrets.relay.as_deref() else {
+        return StatusCode::NOT_FOUND;
+    };
+    let Some(sig) = header(&headers, "x-lookout-signature-256") else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    if !signature::verify(secret, &body, sig) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let Ok(delivery) = serde_json::from_slice::<RelayDelivery>(&body) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    match state.engine.store.first_delivery(&delivery.delivery, now()) {
+        Ok(true) => {}
+        Ok(false) => return StatusCode::ACCEPTED,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR,
+    }
+    if let Some(notice) = delivery.notice {
+        let mut slot = state.engine.notice.lock().unwrap();
+        if slot.is_none() {
+            tracing::warn!("{notice}");
+        }
+        *slot = Some(notice);
+    }
+    let engine = Arc::clone(&state.engine);
+    tokio::spawn(async move {
+        if let Err(err) = engine.ingest(delivery.run).await {
+            tracing::error!("ingesting a relayed run failed: {err:#}");
+        }
+    });
+    StatusCode::ACCEPTED
+}
+
+/// A request sent by `gh lookout wait` and `gh lookout status` over the local socket.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Request {
+    Wait {
+        repo: String,
+        sha: String,
+        timeout: u64,
+    },
+    Status {
+        repo: Option<String>,
+        sha: Option<String>,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Response {
+    Commit(CommitState),
+    Commits(Vec<CommitState>),
+    Error(String),
+}
+
+pub async fn serve_socket(engine: Arc<Engine>, path: &Path) -> Result<()> {
+    if path.exists() {
+        std::fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
+    }
+    let listener =
+        UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let engine = Arc::clone(&engine);
+        tokio::spawn(async move {
+            if let Err(err) = answer(engine, stream).await {
+                tracing::warn!("a socket client failed: {err:#}");
+            }
+        });
+    }
+}
+
+async fn answer(engine: Arc<Engine>, stream: UnixStream) -> Result<()> {
+    let (read, mut write) = stream.into_split();
+    let mut line = String::new();
+    BufReader::new(read).read_line(&mut line).await?;
+    let response = match serde_json::from_str::<Request>(&line) {
+        Ok(request) => handle(&engine, request).await,
+        Err(err) => Response::Error(format!("bad request: {err}")),
+    };
+    let mut text = serde_json::to_string(&response)?;
+    text.push('\n');
+    write.write_all(text.as_bytes()).await?;
+    Ok(())
+}
+
+pub async fn handle(engine: &Arc<Engine>, request: Request) -> Response {
+    match request {
+        Request::Wait { repo, sha, timeout } => match wait(engine, &repo, &sha, timeout).await {
+            Ok(state) => Response::Commit(state),
+            Err(err) => Response::Error(format!("{err:#}")),
+        },
+        Request::Status { repo, sha } => {
+            let result = (|| -> Result<Vec<CommitState>> {
+                let pairs = match (repo, sha) {
+                    (Some(repo), Some(sha)) => vec![(repo, sha)],
+                    (repo, _) => engine.store.recent_commits(repo.as_deref(), 20)?,
+                };
+                pairs
+                    .into_iter()
+                    .map(|(repo, sha)| engine.commit_state(&repo, &sha, 0, now()))
+                    .collect()
+            })();
+            match result {
+                Ok(states) => Response::Commits(states),
+                Err(err) => Response::Error(format!("{err:#}")),
+            }
+        }
+    }
+}
+
+async fn wait(engine: &Arc<Engine>, repo: &str, sha: &str, timeout: u64) -> Result<CommitState> {
+    anyhow::ensure!(sha.len() >= 7, "the commit must have at least 7 characters");
+    let start = now();
+    let deadline = start + timeout;
+    loop {
+        let notified = engine.changed.notified();
+        let state = engine.commit_state(repo, sha, start, now())?;
+        if state.outcome != Outcome::Pending {
+            return Ok(state);
+        }
+        if now() >= deadline {
+            return Ok(CommitState {
+                outcome: Outcome::Timeout,
+                ..state
+            });
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(1), notified).await;
+    }
+}

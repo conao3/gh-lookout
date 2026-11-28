@@ -1,0 +1,29 @@
+# AGENTS.md
+
+## Commands
+
+- Check everything: `nix develop --command make check` (rustfmt and nixfmt check, clippy, Lean build of the generated model, theorem audit, generated files committed, cargo test).
+- Format: `nix develop --command make format`.
+- Build the package: `nix build`.
+
+## Layout
+
+- `src/model.rs`: the Lean model (`leanfran::lean!`) and its theorems. `build.rs` generates Rust from it; the generated Lean is in `lean/` and the cache in `.leanfran/`. Commit both after changing the model.
+- `src/engine.rs`: takes in runs, evaluates commits with `model::verdict`, runs hooks with `model::cond_matches`.
+- `src/server.rs`: `POST /github` (GitHub App webhook, `X-Hub-Signature-256`), `POST /relay` (relay, `X-Lookout-Signature-256`), and the Unix socket for `wait` and `status`.
+- `src/catchup.rs`: the catch-up at startup (`/user/repos` sorted by push, then `/repos/{repo}/actions/runs`).
+- `src/store.rs`: SQLite state.
+- `tests/serve.rs`: runs the binary with signed deliveries and a fake GitHub API.
+
+## Lean and Rust
+
+Lean owns the decisions; Rust owns I/O.
+
+| Function | Property | Theorems |
+|---|---|---|
+| `latest` | keeps, for every run id, an attempt at least as new as every attempt of that id, and keeps only such attempts | `latest_complete`, `latest_sound` |
+| `verdict` | success, failure and no CI happen exactly when their conditions hold; a running attempt keeps the commit pending | `verdict_succeeded_iff`, `verdict_failed_iff`, `verdict_noCi_iff`, `verdict_pending_of_running` |
+| `passedConclusion` | the passing conclusions are `success`, `skipped` and `neutral` | `passedConclusion_iff` |
+| `condMatches` | a hook matches exactly when every condition holds | `condMatches_iff` |
+
+`audit/Audit/Model.lean` runs `#assay` on the four functions; `make check` fails on a hole. `globMatch` is covered through `condMatches_iff` and has `globMatch_star` and `globMatch_exact`.

@@ -1,0 +1,33 @@
+[package]
+name = "gh-lookout"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Receive GitHub webhooks once and wake the agents waiting for CI"
+repository = "https://github.com/conao3/gh-lookout"
+include = ["/src", "/build.rs", "/.leanfran/cache", "/LICENSE", "/README.md"]
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+hmac = "0.12"
+leanfran = { version = "=0.6.0", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+leanfran-build = "=0.6.0"
