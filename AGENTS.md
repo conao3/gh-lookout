@@ -5,12 +5,13 @@
 - Check everything: `nix develop --command make check` (rustfmt and nixfmt check, clippy, Lean build of the generated model, theorem audit, generated files committed, cargo test).
 - Format: `nix develop --command make format`.
 - Build the package: `nix build`.
+- Release: `gh workflow run release.yml --ref master -f version_bump=patch` (GitHub Release with the binaries `gh extension install` uses).
 
 ## Layout
 
 - `src/model.rs`: the Lean model (`leanfran::lean!`) and its theorems. `build.rs` generates Rust from it; the generated Lean is in `lean/` and the cache in `.leanfran/`. Commit both after changing the model.
 - `src/engine.rs`: takes in runs, evaluates commits with `model::verdict`, runs hooks with `model::cond_matches`.
-- `src/server.rs`: `POST /github` (GitHub App webhook, `X-Hub-Signature-256`), `POST /relay` (relay, `X-Lookout-Signature-256`), and the Unix socket for `wait` and `status`.
+- `src/server.rs`: `POST /github` (GitHub App webhook, `X-Hub-Signature-256`), `POST /relay` (relay, `X-Lookout-Signature-256`), the Unix socket for `wait` and `status`, and `GET /api/wait` and `GET /api/status` on `api_listen` for clients on other hosts.
 - `src/catchup.rs`: the catch-up at startup (`/user/repos` sorted by push, then `/repos/{repo}/actions/runs`).
 - `src/store.rs`: SQLite state.
 - `tests/serve.rs`: runs the binary with signed deliveries and a fake GitHub API.

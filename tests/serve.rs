@@ -33,6 +33,10 @@ fn free_port() -> u16 {
 }
 
 fn write_config(dir: &Path, port: u16, api_url: &str) {
+    write_config_with(dir, port, api_url, "");
+}
+
+fn write_config_with(dir: &Path, port: u16, api_url: &str, server_extra: &str) {
     std::fs::write(dir.join("secret"), SECRET).unwrap();
     let config = format!(
         r#"
@@ -40,6 +44,7 @@ fn write_config(dir: &Path, port: u16, api_url: &str) {
 listen = "127.0.0.1:{port}"
 socket = "{dir}/lookout.sock"
 database = "{dir}/state.sqlite3"
+{server_extra}
 
 [github]
 webhook_secret_file = "{dir}/secret"
@@ -298,4 +303,54 @@ async fn a_restart_catches_up_on_runs_finished_while_stopped() {
     );
     assert!(out.contains("actions/runs/7"), "{out}");
     assert!(!out.contains("actions/runs/6"), "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_on_another_host_waits_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let api_port = free_port();
+    write_config_with(
+        dir.path(),
+        port,
+        "http://127.0.0.1:9",
+        &format!("api_listen = \"127.0.0.1:{api_port}\""),
+    );
+    let daemon = start(dir.path(), port);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::net::TcpStream::connect(("127.0.0.1", api_port)).is_err() {
+        assert!(Instant::now() < deadline, "the HTTP API did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let client = dir.path().join("client.toml");
+    std::fs::write(
+        &client,
+        format!("[client]\nurl = \"http://127.0.0.1:{api_port}/\"\n"),
+    )
+    .unwrap();
+
+    assert_eq!(
+        deliver(
+            &daemon,
+            "h1",
+            &payload("completed", Some("success"), "CI", 1),
+            SECRET
+        )
+        .await,
+        202
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_gh-lookout"))
+        .args(["--config", &client.to_string_lossy()])
+        .args(["wait", REPO, SHA, "--timeout", "20"])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{out}");
+    assert!(out.contains("success"), "{out}");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_gh-lookout"))
+        .args(["--config", &client.to_string_lossy(), "status"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stdout).contains(REPO));
 }

@@ -36,6 +36,7 @@ nix run github:conao3/gh-lookout -- --help
 listen = "127.0.0.1:8765"                      # where GitHub's webhooks arrive (POST /github)
 # socket = "$XDG_RUNTIME_DIR/gh-lookout.sock"  # where `wait` and `status` connect
 # database = "~/.local/state/gh-lookout/state.sqlite3"
+# api_listen = "127.0.0.1:8768"               # answer `wait` and `status` over HTTP for other hosts
 
 [github]
 webhook_secret_file = "/run/secrets/gh-lookout-webhook-secret"
@@ -65,6 +66,17 @@ A hook runs its command, without a shell, when its `when` matches:
 
 In the command, `{event}`, `{repo}`, `{sha}`, `{sha_short}`, `{branch}`, `{workflow}`, `{conclusion}` and `{url}` are replaced with their values, and the same values are in the environment as `LOOKOUT_EVENT`, `LOOKOUT_REPO` and so on. For `commit_completed`, `{conclusion}` is `success` or `failure`, and `{workflow}` and `{url}` are those of a failed run, if any.
 
+### Other hosts
+
+Run the daemon on one host and set `api_listen` there. Make that address reachable from your other hosts only (for example `tailscale serve --https=8768 --bg http://127.0.0.1:8768`, which serves the tailnet), and point the other hosts' `config.toml` at it:
+
+```toml
+[client]
+url = "https://<machine>.<tailnet>.ts.net:8768"
+```
+
+`gh lookout wait` and `gh lookout status` on those hosts then ask that daemon. The HTTP API has no authentication of its own; keep it off the public internet.
+
 ## Usage
 
 ```sh
@@ -82,6 +94,10 @@ The decisions (which attempts of a run count, when a commit's CI is finished, wh
 ```sh
 nix develop --command make check
 ```
+
+## Release
+
+`gh workflow run release.yml --ref master -f version_bump=patch` bumps the version, tags it, builds `gh-lookout-linux-amd64`, `gh-lookout-linux-arm64` and `gh-lookout-darwin-arm64`, and attaches them to a GitHub Release, which `gh extension install conao3/gh-lookout` downloads.
 
 ## License
 

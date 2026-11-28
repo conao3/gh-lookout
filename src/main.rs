@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+use gh_lookout::config::Endpoint;
 use gh_lookout::engine::{CommitState, Engine, Outcome, now};
 use gh_lookout::server::{self, Request, Response, Secrets};
 use gh_lookout::store::Store;
@@ -80,8 +81,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             timeout,
             json,
         } => {
-            let socket = config::client_socket(&cli.config);
-            match request(&socket, &Request::Wait { repo, sha, timeout }).await? {
+            let endpoint = config::client_endpoint(&cli.config);
+            match wait(&endpoint, repo, sha, timeout).await? {
                 Response::Commit(state) => {
                     print_states(std::slice::from_ref(&state), json)?;
                     Ok(ExitCode::from(state.outcome.exit_code() as u8))
@@ -91,8 +92,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
         Command::Status { repo, sha, json } => {
-            let socket = config::client_socket(&cli.config);
-            match request(&socket, &Request::Status { repo, sha }).await? {
+            let endpoint = config::client_endpoint(&cli.config);
+            match request(&endpoint, &Request::Status { repo, sha }).await? {
                 Response::Commits(states) => {
                     print_states(&states, json)?;
                     Ok(ExitCode::SUCCESS)
@@ -106,8 +107,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
 
 async fn serve(path: &Path) -> Result<()> {
     let config = config::load(path)?;
+    let github = config
+        .github
+        .as_ref()
+        .context("`gh lookout serve` needs the [github] section")?;
     let secrets = Arc::new(Secrets {
-        github: config::read_secret(&config.github.webhook_secret_file)?,
+        github: config::read_secret(&github.webhook_secret_file)?,
         relay: config
             .relay
             .as_ref()
@@ -131,10 +136,23 @@ async fn serve(path: &Path) -> Result<()> {
     let socket_engine = Arc::clone(&engine);
     let socket =
         tokio::spawn(async move { server::serve_socket(socket_engine, &socket_path).await });
+    let api = match config.server.api_listen {
+        Some(addr) => {
+            let listener = tokio::net::TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("binding {addr}"))?;
+            tracing::info!(api_listen = %addr, "serving the HTTP API");
+            let app = server::api_router(Arc::clone(&engine));
+            Some(tokio::spawn(
+                async move { axum::serve(listener, app).await },
+            ))
+        }
+        None => None,
+    };
 
     if let Some(since) = since {
-        match catchup::token(&config.github.token_command)
-            .and_then(|token| catchup::Client::new(&config.github.api_url, token))
+        match catchup::token(&github.token_command)
+            .and_then(|token| catchup::Client::new(&github.api_url, token))
         {
             Ok(client) => match catchup::run(&engine, &client, since).await {
                 Ok(count) => tracing::info!(count, "caught up on the runs updated while stopped"),
@@ -143,14 +161,84 @@ async fn serve(path: &Path) -> Result<()> {
             Err(err) => tracing::warn!("catching up skipped: {err:#}"),
         }
     }
+    let api = async move {
+        match api {
+            Some(handle) => handle.await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         result = http => result??,
         result = socket => result??,
+        result = api => result??,
     }
     Ok(())
 }
 
-async fn request(socket: &Path, request: &Request) -> Result<Response> {
+/// Wait through the endpoint; over HTTP, repeat bounded requests until the outcome is known.
+async fn wait(endpoint: &Endpoint, repo: String, sha: String, timeout: u64) -> Result<Response> {
+    let Endpoint::Http(_) = endpoint else {
+        return request(endpoint, &Request::Wait { repo, sha, timeout }).await;
+    };
+    let deadline = now() + timeout;
+    loop {
+        let chunk = deadline.saturating_sub(now()).min(server::HTTP_WAIT_LIMIT);
+        let response = request(
+            endpoint,
+            &Request::Wait {
+                repo: repo.clone(),
+                sha: sha.clone(),
+                timeout: chunk,
+            },
+        )
+        .await?;
+        match &response {
+            Response::Commit(state) if state.outcome == Outcome::Timeout && now() < deadline => {
+                continue;
+            }
+            _ => return Ok(response),
+        }
+    }
+}
+
+async fn request(endpoint: &Endpoint, request: &Request) -> Result<Response> {
+    match endpoint {
+        Endpoint::Socket(socket) => request_socket(socket, request).await,
+        Endpoint::Http(url) => request_http(url, request).await,
+    }
+}
+
+async fn request_http(url: &str, request: &Request) -> Result<Response> {
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("gh-lookout/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(server::HTTP_WAIT_LIMIT + 30))
+        .build()?;
+    let builder = match request {
+        Request::Wait { repo, sha, timeout } => client.get(format!("{url}/api/wait")).query(&[
+            ("repo", repo.clone()),
+            ("sha", sha.clone()),
+            ("timeout", timeout.to_string()),
+        ]),
+        Request::Status { repo, sha } => {
+            let mut query = Vec::new();
+            if let Some(repo) = repo {
+                query.push(("repo", repo.clone()));
+            }
+            if let Some(sha) = sha {
+                query.push(("sha", sha.clone()));
+            }
+            client.get(format!("{url}/api/status")).query(&query)
+        }
+    };
+    let response = builder
+        .send()
+        .await
+        .with_context(|| format!("connecting to {url}; is `gh lookout serve` running there?"))?
+        .error_for_status()?;
+    Ok(response.json().await?)
+}
+
+async fn request_socket(socket: &Path, request: &Request) -> Result<Response> {
     let stream = UnixStream::connect(socket).await.with_context(|| {
         format!(
             "connecting to {}; is `gh lookout serve` running?",

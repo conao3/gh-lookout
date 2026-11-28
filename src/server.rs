@@ -5,9 +5,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::post;
+use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -127,6 +127,65 @@ async fn relay_webhook(
         }
     });
     StatusCode::ACCEPTED
+}
+
+/// Longest wait a single HTTP request may hold; clients repeat requests to wait longer.
+pub const HTTP_WAIT_LIMIT: u64 = 60;
+
+#[derive(Debug, Deserialize)]
+struct WaitQuery {
+    repo: String,
+    sha: String,
+    #[serde(default)]
+    timeout: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct StatusQuery {
+    repo: Option<String>,
+    sha: Option<String>,
+}
+
+/// `GET /api/wait` and `GET /api/status`, answering the same as the local socket.
+pub fn api_router(engine: Arc<Engine>) -> Router {
+    Router::new()
+        .route("/api/wait", get(api_wait))
+        .route("/api/status", get(api_status))
+        .with_state(engine)
+}
+
+async fn api_wait(
+    State(engine): State<Arc<Engine>>,
+    Query(q): Query<WaitQuery>,
+) -> axum::Json<Response> {
+    let timeout = q.timeout.min(HTTP_WAIT_LIMIT);
+    axum::Json(
+        handle(
+            &engine,
+            Request::Wait {
+                repo: q.repo,
+                sha: q.sha,
+                timeout,
+            },
+        )
+        .await,
+    )
+}
+
+async fn api_status(
+    State(engine): State<Arc<Engine>>,
+    Query(q): Query<StatusQuery>,
+) -> axum::Json<Response> {
+    axum::Json(
+        handle(
+            &engine,
+            Request::Status {
+                repo: q.repo,
+                sha: q.sha,
+            },
+        )
+        .await,
+    )
 }
 
 /// A request sent by `gh lookout wait` and `gh lookout status` over the local socket.

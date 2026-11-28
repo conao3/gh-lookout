@@ -9,8 +9,9 @@ use serde::Deserialize;
 pub struct Config {
     #[serde(default)]
     pub server: ServerConfig,
-    pub github: GithubConfig,
+    pub github: Option<GithubConfig>,
     pub relay: Option<RelayConfig>,
+    pub client: Option<ClientConfig>,
     #[serde(default)]
     pub wait: WaitConfig,
     #[serde(default, rename = "hook")]
@@ -26,11 +27,14 @@ pub struct ServerConfig {
     pub socket: PathBuf,
     #[serde(default = "default_database")]
     pub database: PathBuf,
+    /// Address that answers `wait` and `status` over HTTP, for clients on other hosts.
+    pub api_listen: Option<SocketAddr>,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            api_listen: None,
             listen: default_listen(),
             socket: default_socket(),
             database: default_database(),
@@ -46,6 +50,13 @@ pub struct GithubConfig {
     pub api_url: String,
     #[serde(default = "default_token_command")]
     pub token_command: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientConfig {
+    /// Base URL of a daemon's `api_listen`; when set, `wait` and `status` ask it over HTTP.
+    pub url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -176,9 +187,20 @@ pub fn read_secret(path: &Path) -> Result<Vec<u8>> {
     Ok(secret.as_bytes().to_vec())
 }
 
-/// Socket path used by the client commands when no configuration file exists.
-pub fn client_socket(path: &Path) -> PathBuf {
-    load(path)
-        .map(|config| config.server.socket)
-        .unwrap_or_else(|_| default_socket())
+/// Where the client commands send their requests.
+pub enum Endpoint {
+    Socket(PathBuf),
+    Http(String),
+}
+
+/// The endpoint for the client commands; the default socket when no configuration file exists.
+pub fn client_endpoint(path: &Path) -> Endpoint {
+    match load(path) {
+        Ok(Config {
+            client: Some(client),
+            ..
+        }) => Endpoint::Http(client.url.trim_end_matches('/').to_string()),
+        Ok(config) => Endpoint::Socket(config.server.socket),
+        Err(_) => Endpoint::Socket(default_socket()),
+    }
 }
