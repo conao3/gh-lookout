@@ -172,7 +172,7 @@ function installationSection(entry: AccountEntry, index: number): Html {
     <div class="inst">
       ${index === 0 ? html`<h1>${title}</h1>` : html`<h2 class="h1">${title}</h2>`}
       ${o.registration ? html`<span class="label ok">Active</span>` : html`<span class="label gray">Not registered</span>`}
-      ${o.sponsor ? html`<span class="label sponsors">Sponsor</span>` : html`<span class="label gray">Free</span>`}
+      ${o.maintainer ? html`<span class="label sponsors">Maintainer</span>` : o.sponsor ? html`<span class="label sponsors">Sponsor</span>` : html`<span class="label gray">Free</span>`}
       <span class="spacer"></span><span class="small muted">${scope}</span>
     </div>
   </div>`
@@ -217,16 +217,19 @@ function installationSection(entry: AccountEntry, index: number): Html {
       <div class="stat">
         <div class="k">Plan</div>
         ${
-          o.sponsor
-            ? html`<div class="v">Sponsor</div>
-                <p class="sub">
-                  ${installation.account.login} sponsors conao3. There is no delay.
-                </p>`
-            : html`<div class="v">Free</div>
-                <p class="sub">${installation.account.login} is not a sponsor.</p>
-                <a class="btn sponsor" href="https://github.com/sponsors/conao3"
-                  >${icon("heart")}Sponsor from $4 a month</a
-                >`
+          o.maintainer
+            ? html`<div class="v">Maintainer</div>
+                <p class="sub">Installations of the relay's maintainer are never delayed.</p>`
+            : o.sponsor
+              ? html`<div class="v">Sponsor</div>
+                  <p class="sub">
+                    ${installation.account.login} sponsors conao3. There is no delay.
+                  </p>`
+              : html`<div class="v">Free</div>
+                  <p class="sub">${installation.account.login} is not a sponsor.</p>
+                  <a class="btn sponsor" href="https://github.com/sponsors/conao3"
+                    >${icon("heart")}Sponsor from $4 a month</a
+                  >`
         }
       </div>
     </div>

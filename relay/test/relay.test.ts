@@ -277,6 +277,28 @@ describe("installation", () => {
   })
 })
 
+describe("maintainer", () => {
+  test("the maintainer's installation is never delayed and is marked", async () => {
+    const posts: boolean[] = []
+    const maintainer = { id: 4703128, login: "conao3" }
+    const core = new InstallationCore(
+      new MemoryStore(),
+      { free: 1, delaySeconds: 600, maintainer: "conao3" },
+      async () => false,
+      async (_u, body) => {
+        posts.push(JSON.parse(body).delayed)
+        return { status: 202, body: "" }
+      },
+    )
+    await core.register("https://daemon.test/relay", maintainer, 0)
+    for (const d of ["a", "b", "c"]) await core.accept(d, run("completed"), maintainer, 5)
+    await core.drain(5)
+    expect(posts).toEqual([false, false, false])
+    const overview = await core.overview(5)
+    expect(overview).toMatchObject({ maintainer: true, sponsor: true, delayed: false, count: 3 })
+  })
+})
+
 describe("sponsors", () => {
   test("webhook records win over the cached check, which lasts a day", async () => {
     let calls = 0
@@ -512,6 +534,7 @@ describe("pages", () => {
             free: 3000,
             delaySeconds: 600,
             sponsor: false,
+            maintainer: false,
             delayed: true,
             queue: { size: 1, nextAt: Date.UTC(2026, 10, 28, 6, 4) },
             records: [

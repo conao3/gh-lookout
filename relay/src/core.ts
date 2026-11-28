@@ -75,6 +75,7 @@ export interface Overview {
   free: number
   delaySeconds: number
   sponsor: boolean
+  maintainer: boolean
   delayed: boolean
   queue: { size: number; nextAt: number | null }
   records: DeliveryRecord[]
@@ -142,7 +143,7 @@ export class InstallationCore {
     if (!registration) return false
     const week = weekOf(now)
     const countBefore = (await this.store.get<number>(`count:${week}`)) ?? 0
-    const sponsor = await this.isSponsor(account)
+    const sponsor = this.isMaintainer(account) || (await this.isSponsor(account))
     const noticed = (await this.store.get<boolean>(`noticed:${week}`)) ?? false
     const decided = plan({
       run,
@@ -276,7 +277,10 @@ export class InstallationCore {
     const registration = await this.store.get<Registration>("registration")
     const week = weekOf(now)
     const count = (await this.store.get<number>(`count:${week}`)) ?? 0
-    const sponsor = registration ? await this.isSponsor(registration.account) : false
+    const maintainer = registration ? this.isMaintainer(registration.account) : false
+    const sponsor = registration
+      ? maintainer || (await this.isSponsor(registration.account))
+      : false
     const queued = await this.store.list<Queued>({ prefix: "q:" })
     const firstKey = queued.keys().next().value
     const records = [...(await this.store.list<DeliveryRecord>({ prefix: "r:" })).values()]
@@ -289,6 +293,7 @@ export class InstallationCore {
       free: this.settings.free,
       delaySeconds: this.settings.delaySeconds,
       sponsor,
+      maintainer,
       delayed: !sponsor && count > this.settings.free,
       queue: {
         size: queued.size,
@@ -296,6 +301,10 @@ export class InstallationCore {
       },
       records: records.toReversed(),
     }
+  }
+
+  private isMaintainer(account: Account): boolean {
+    return account.login.toLowerCase() === this.settings.maintainer.toLowerCase()
   }
 
   private async updateRecord(key: string, change: Partial<DeliveryRecord>): Promise<void> {
