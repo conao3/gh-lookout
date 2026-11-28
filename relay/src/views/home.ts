@@ -74,6 +74,7 @@ conao3/gh-lookout f5c4255 <span class="g">success</span>
     </section>
 
     <section class="section" id="how-it-works">
+      <div class="eyebrow">Architecture</div>
       <h2>How it works</h2>
       <p>
         GitHub sends each workflow run to the relay once. The relay forwards it to your daemon, and
@@ -110,6 +111,7 @@ conao3/gh-lookout f5c4255 <span class="g">success</span>
     </section>
 
     <section class="section" id="pricing">
+      <div class="eyebrow">Plans</div>
       <h2>Pricing</h2>
       <p>
         Only completed workflow runs count. <code>queued</code> and <code>in_progress</code> are
@@ -165,6 +167,7 @@ conao3/gh-lookout f5c4255 <span class="g">success</span>
     </section>
 
     <section class="section" id="questions">
+      <div class="eyebrow">FAQ</div>
       <h2>Questions</h2>
       <div class="faq">
         <div>
