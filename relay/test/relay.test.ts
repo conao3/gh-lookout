@@ -537,7 +537,7 @@ describe("pages", () => {
     expect(page).toContain("Deliveries are 10 minutes late until Dec 1.")
     expect(page).toContain("Not answering")
     expect(page).toContain("Danger zone")
-    expect(page).toContain("retrying · 2 tries")
+    expect(page).toContain("retrying, 2 tries")
     expect(page).toContain("3,214")
     expect(page).toContain("f5c4255")
     expect(page).not.toContain("style=")

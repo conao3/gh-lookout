@@ -51,7 +51,7 @@ function resultCell(record: DeliveryRecord): Html {
         ? html`<span class="label attention">due ${utcTime(record.dueAt).slice(-8, -3)}</span>`
         : html`<span class="label gray">sending</span>`
     case "retrying":
-      return html`<span class="label bad">retrying · ${record.attempts} tries</span>`
+      return html`<span class="label bad">retrying, ${record.attempts} tries</span>`
     default:
       return html`<span class="label bad">dropped</span>`
   }
@@ -80,7 +80,7 @@ function recordsTable(records: DeliveryRecord[], delayMinutes: number): Html {
             html`<tr>
               <td>
                 <div class="t">${r.workflow || "workflow"}</div>
-                <div class="s">${r.repo} · ${r.sha.slice(0, 7)}</div>
+                <div class="s"><span>${r.repo}</span><span>${r.sha.slice(0, 7)}</span></div>
               </td>
               <td>${statusLabel(r.status)}</td>
               <td>${r.delayed ? `${delayMinutes} min` : "none"}</td>
@@ -151,7 +151,8 @@ function daemonCard(installation: SessionInstallation, o: Overview): Html {
       last
         ? html`<div class="v"><span class="dot"></span>Delivering</div>
             <p class="sub">
-              Last delivery ${utcTime(last.receivedAt).slice(0, -3)} UTC · no retries waiting
+              Last delivery at ${utcTime(last.receivedAt).slice(0, -3)} UTC, with no retries
+              waiting.
             </p>`
         : html`<div class="v"><span class="dot idle"></span>Waiting for a run</div>
             <p class="sub">Nothing was delivered yet. Send a test delivery to check the setup.</p>`
@@ -303,7 +304,7 @@ export function accountPage(login: string, entries: AccountEntry[], flash: Flash
         ${flash ? html`<div class="top-flash">${flashBox(flash)}</div>` : ""}${entries.map(installationSection)}
       </div>`
     : noInstallation()
-  return layout({ title: "Account · gh-lookout relay", login, body })
+  return layout({ title: "Account | gh-lookout relay", login, body })
 }
 
 function noInstallation(): Html {
@@ -382,7 +383,7 @@ EOF
       </div>
     </div>
   </div>`
-  return layout({ title: "Save the relay secret · gh-lookout relay", login, body })
+  return layout({ title: "Save the relay secret | gh-lookout relay", login, body })
 }
 
 export function errorPage(
@@ -402,5 +403,5 @@ export function errorPage(
       </div>
     </div>
   </div>`
-  return layout({ title: `${title} · gh-lookout relay`, login, body })
+  return layout({ title: `${title} | gh-lookout relay`, login, body })
 }

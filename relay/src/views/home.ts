@@ -38,7 +38,8 @@ export function homePage({ free, delayMinutes, login }: HomeSettings): Html {
           <a class="btn lg" href="#how-it-works">See how it works</a>
         </div>
         <p class="fine">
-          Free for ${n(free)} completed runs a month · No limit for sponsors · Apache-2.0
+          Free for ${n(free)} completed runs a month, with no limit for sponsors. Open source under
+          Apache-2.0.
         </p>
       </div>
       <figure class="chart" aria-label="API requests in one hour with three agents waiting for CI">

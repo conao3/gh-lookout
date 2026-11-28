@@ -214,7 +214,7 @@ table.dt td { padding: 12px 16px; border-bottom: 1px solid var(--border-muted); 
 table.dt tr:last-child td { border-bottom: 0; }
 table.dt .r { text-align: right; }
 .dl .t { font-weight: 600; color: var(--fg); }
-.dl .s { font-family: var(--mono); font-size: 0.75rem; color: var(--fg-muted); margin-top: 2px; }
+.dl .s { font-family: var(--mono); font-size: 0.75rem; color: var(--fg-muted); margin-top: 2px; display: flex; gap: 12px; }
 .dl .time { color: var(--fg-muted); font-size: 0.75rem; }
 .empty { padding: 24px 16px; color: var(--fg-muted); text-align: center; }
 
