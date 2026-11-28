@@ -92,7 +92,6 @@ async fn github_webhook(
     }
 }
 
-/// The answer to the relay's test delivery (`X-Lookout-Event: ping`).
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PingAnswer {
     pub version: String,
@@ -223,7 +222,6 @@ pub enum Request {
         repo: String,
         sha: String,
         timeout: u64,
-        /// When the waiter started, in seconds since the epoch; the time of this request when absent.
         #[serde(default)]
         since: Option<u64>,
     },

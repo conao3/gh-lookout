@@ -7,7 +7,6 @@ export function escapeHtml(text: string): string {
     .replaceAll("'", "&#39;")
 }
 
-/** Markup that is already safe to put in a page. */
 export class Html {
   constructor(readonly value: string) {}
   toString(): string {
@@ -24,7 +23,6 @@ function render(part: Part): string {
   return escapeHtml(String(part))
 }
 
-/** A template tag that escapes every value except `Html`. */
 export function html(strings: TemplateStringsArray, ...values: Part[]): Html {
   let out = strings[0] ?? ""
   values.forEach((value, i) => {
@@ -58,7 +56,6 @@ const PATHS = {
 
 export type IconName = keyof typeof PATHS
 
-/** An inline icon (Octicons, MIT). */
 export function icon(name: IconName, label?: string): Html {
   const viewBox = name === "logo" ? "0 0 24 24" : "0 0 16 16"
   const a11y = label ? `role="img" aria-label="${escapeHtml(label)}"` : 'aria-hidden="true"'
@@ -73,7 +70,6 @@ export const arrowSvg = new Html(
 
 export interface Layout {
   title: string
-  /** The signed-in GitHub login, if any. */
   login?: string | null
   body: Html
 }

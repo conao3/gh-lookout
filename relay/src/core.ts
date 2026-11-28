@@ -12,7 +12,6 @@ import {
   sign,
 } from "./lib.ts"
 
-/** The part of Durable Object storage the cores use. */
 export interface Store {
   get<T>(key: string): Promise<T | undefined>
   put(key: string, value: unknown): Promise<void>
@@ -29,7 +28,6 @@ export interface Registration {
   registeredAt: number
 }
 
-/** What a POST to the daemon returned: its HTTP status and body, or why it could not be sent. */
 export type SendResult = { status: number; body: string } | { error: string }
 
 export type Send = (
@@ -47,7 +45,6 @@ interface Queued {
 
 export type DeliveryResult = "queued" | "delivered" | "retrying" | "dropped"
 
-/** One forwarded run, as the account page lists it. */
 export interface DeliveryRecord {
   delivery: string
   receivedAt: number
@@ -90,7 +87,6 @@ export interface Owner {
   secret(): Promise<string | null>
 }
 
-/** How many delivery records an installation keeps. */
 export const RECORD_LIMIT = 50
 
 const recordKey = (receivedAt: number, delivery: string) =>
@@ -185,7 +181,6 @@ export class UserCore {
   }
 }
 
-/** One GitHub App installation: its endpoint, its owner, its queue and its records. */
 export class InstallationCore {
   constructor(
     private store: Store,
@@ -202,7 +197,6 @@ export class InstallationCore {
     } satisfies Registration)
   }
 
-  /** Change the endpoint. Return false when nothing is registered. */
   async setEndpoint(endpoint: string): Promise<boolean> {
     const registration = await this.registration()
     if (!registration) return false
@@ -217,7 +211,6 @@ export class InstallationCore {
     }
   }
 
-  /** Queue a run for delivery. Return false when the installation has no endpoint. */
   async accept(delivery: string, run: RunRecord, now: number): Promise<boolean> {
     const registration = await this.registration()
     if (!registration) return false
@@ -248,7 +241,6 @@ export class InstallationCore {
     return true
   }
 
-  /** Deliver every queued run that is due, and schedule the next one. */
   async drain(now: number): Promise<void> {
     const registration = await this.registration()
     const secret = registration ? await this.owner(registration.owner).secret() : null
@@ -291,7 +283,6 @@ export class InstallationCore {
     if (next !== null) await this.store.setAlarm(next)
   }
 
-  /** Send the deliveries that failed before at once; delayed ones keep their time. Return how many. */
   async retryNow(now: number): Promise<number> {
     const queued = await this.store.list<Queued>({ prefix: "q:" })
     let moved = 0
@@ -306,7 +297,6 @@ export class InstallationCore {
     return moved
   }
 
-  /** Send a signed test delivery to the daemon and report what it answered. */
   async ping(): Promise<PingResult> {
     const registration = await this.registration()
     if (!registration) return { ok: false, status: null, reason: "nothing is registered" }
@@ -379,7 +369,6 @@ export class InstallationCore {
   }
 }
 
-/** Who sponsors the maintainer, from the Sponsors webhook and a cached GitHub check. */
 export class SponsorsCore {
   constructor(
     private store: Store,

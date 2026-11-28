@@ -14,7 +14,6 @@ function fromBase64url(text: string): Uint8Array {
   return Uint8Array.from(atob(padded), (c) => c.charCodeAt(0))
 }
 
-/** A JWT that authenticates as the GitHub App; `pem` is a PKCS#8 private key. */
 export async function appJwt(appId: string, pem: string, now = Date.now()): Promise<string> {
   const der = Uint8Array.from(atob(pem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "")), (c) =>
     c.charCodeAt(0),
@@ -43,7 +42,6 @@ const headers = (token: string) => ({
   "User-Agent": "gh-lookout-relay",
 })
 
-/** An installation token for the App's installation on `account`. */
 export async function installationToken(jwt: string, account: string): Promise<string> {
   const found = await fetch(`https://api.github.com/users/${account}/installation`, {
     headers: headers(jwt),
@@ -58,7 +56,6 @@ export async function installationToken(jwt: string, account: string): Promise<s
   return z.object({ token: z.string() }).parse(await created.json()).token
 }
 
-/** Whether `login` publicly sponsors `maintainer`. */
 export async function isSponsoredBy(
   token: string,
   maintainer: string,
@@ -91,13 +88,11 @@ async function sessionMac(secret: string, body: string): Promise<string> {
   return base64url(await crypto.subtle.sign("HMAC", key, encoder.encode(body)))
 }
 
-/** A tamper-proof token carrying `value`. */
 export async function signSession(secret: string, value: unknown): Promise<string> {
   const body = base64url(encoder.encode(JSON.stringify(value)))
   return `${body}.${await sessionMac(secret, body)}`
 }
 
-/** The value of a token made by `signSession`, or null when it was changed. */
 export async function readSession<T>(
   secret: string,
   token: string,

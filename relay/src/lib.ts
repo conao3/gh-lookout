@@ -1,6 +1,5 @@
 import * as z from "zod"
 
-/** A workflow run in the shape the gh-lookout daemon reads on `POST /relay`. */
 export interface RunRecord {
   repo: string
   run_id: number
@@ -15,7 +14,6 @@ export interface RunRecord {
   updated_at: number
 }
 
-/** The body of `POST /relay`. */
 export interface RelayDelivery {
   delivery: string
   run: RunRecord
@@ -45,12 +43,10 @@ async function hmac(secret: string, body: string): Promise<ArrayBuffer> {
   return crypto.subtle.sign("HMAC", key, encoder.encode(body))
 }
 
-/** `sha256=<hex>` of `body` signed with `secret`, as GitHub and the daemon expect. */
 export async function sign(secret: string, body: string): Promise<string> {
   return `sha256=${hex(await hmac(secret, body))}`
 }
 
-/** Check a `sha256=<hex>` signature in constant time. */
 export async function verify(
   secret: string,
   body: string,
@@ -84,7 +80,6 @@ const WorkflowRunPayload = z.object({
   installation: z.object({ id: z.number() }),
 })
 
-/** Parse a `workflow_run` webhook body into the fields the relay keeps. */
 export function parseWorkflowRun(
   body: string,
 ): { installation: number; account: Account; run: RunRecord } | null {
@@ -110,7 +105,6 @@ export function parseWorkflowRun(
   }
 }
 
-/** The week a time falls in, as the date (`YYYY-MM-DD`) of its Monday in UTC. */
 export function weekOf(ms: number): string {
   const day = new Date(ms).getUTCDay()
   const monday = Math.floor(ms / 86_400_000) - ((day + 6) % 7)
@@ -118,19 +112,12 @@ export function weekOf(ms: number): string {
 }
 
 export interface Plan {
-  /** Completed runs counted this week after this run. */
   count: number
-  /** When to deliver, in milliseconds since the epoch. */
   dueAt: number
   delayed: boolean
-  /** Whether this delivery carries the weekly notice. */
   notice: boolean
 }
 
-/**
- * Decide how to deliver a run. Only completed runs count toward the free quota. A sponsor's
- * runs are never delayed; others' runs are delayed once the week's completed runs exceed `free`.
- */
 export function plan(args: {
   run: RunRecord
   countBefore: number
@@ -150,14 +137,12 @@ export function plan(args: {
   }
 }
 
-/** Seconds to wait before retrying a delivery after `attempts` failures; null to give up. */
 export function retryAfter(attempts: number, firstAt: number, now: number): number | null {
   if (now - firstAt > 3 * 24 * 3600 * 1000) return null
   const steps = [60, 300, 1800]
   return steps[Math.min(attempts - 1, steps.length - 1)] ?? 1800
 }
 
-/** A storage key that sorts by due time. */
 export function queueKey(dueAt: number, delivery: string): string {
   return `q:${String(dueAt).padStart(15, "0")}:${delivery}`
 }
@@ -170,12 +155,10 @@ export function noticeText(maintainer: string, free: number, delaySeconds: numbe
   )
 }
 
-/** What the daemon answered to a test delivery. */
 export type PingResult =
   | { ok: true; version: string }
   | { ok: false; status: number | null; reason: string }
 
-/** The sentence the account page shows for a test delivery's result. */
 export function pingMessage(result: PingResult): { tone: "ok" | "bad"; text: string } {
   if (result.ok) return { tone: "ok", text: `Your daemon answered (gh-lookout ${result.version}).` }
   switch (result.status) {

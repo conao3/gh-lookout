@@ -1,4 +1,3 @@
-/** The stylesheet every page links. Colors and sizes follow Primer primitives. */
 export const STYLE = `:root {
   color-scheme: light dark;
   --fg: #1f2328; --fg-muted: #59636e; --bg: #ffffff; --bg-muted: #f6f8fa; --bg-inset: #0d1117;
@@ -106,7 +105,6 @@ form.inline { display: inline; margin: 0; }
 .term pre { margin: 0; padding: 14px 16px; overflow-x: auto; }
 .term .p, .term .c { color: #9198a1; } .term .g { color: #3fb950; } .term .b { color: #4493f8; }
 
-/* home */
 .hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 520px); gap: 48px; padding: 80px 0 0; align-items: start; }
 .hero h1 { font-size: 2.5rem; margin: 16px 0; letter-spacing: -0.01em; }
 .lead { font-size: 1rem; color: var(--fg-muted); margin: 0 0 24px; max-width: 560px; }
@@ -170,7 +168,6 @@ form.inline { display: inline; margin: 0; }
 .footer a { color: var(--fg-muted); }
 main { padding-bottom: 64px; }
 
-/* account */
 .top-flash { margin-top: 24px; }
 .installation + .installation { border-top: 1px solid var(--border); margin-top: 16px; }
 .ph { padding: 40px 0 24px; border-bottom: 1px solid var(--border); margin: 0 0 32px; }
@@ -220,7 +217,6 @@ table.dt .r { text-align: right; }
 .records { margin-top: 16px; }
 .unregister { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 16px; }
 
-/* forms */
 .narrow { max-width: 640px; margin: 48px auto 0; }
 .narrow h1 { font-size: 1.5rem; margin: 0 0 8px; }
 .narrow > p { margin: 0 0 24px; color: var(--fg-muted); }
@@ -273,7 +269,6 @@ input:focus-visible, select:focus-visible, .btn:focus-visible, summary:focus-vis
 }
 `
 
-/** The only script: copy the text of the element a button points at. */
 export const SCRIPT = `document.addEventListener("click", async (event) => {
   const button = event.target instanceof Element ? event.target.closest("[data-copy]") : null
   if (!button) return

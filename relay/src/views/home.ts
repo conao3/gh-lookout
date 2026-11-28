@@ -8,10 +8,8 @@ export interface HomeSettings {
 
 const n = (value: number) => value.toLocaleString("en-US")
 
-/** `gh run watch` fetches the run and its jobs every 3 seconds. */
 export const WATCH_REQUESTS_PER_HOUR = 2 * (3600 / 3)
 
-/** GitHub's REST API limit for a signed-in user. */
 export const REST_LIMIT = 5000
 
 export function homePage({ free, delayMinutes, login }: HomeSettings): Html {

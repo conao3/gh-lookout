@@ -17,7 +17,6 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 const pad = (value: number) => String(value).padStart(2, "0")
 const n = (value: number) => value.toLocaleString("en-US")
 
-/** `Nov 28 05:25:52` in UTC. */
 export function utcTime(ms: number): string {
   const d = new Date(ms)
   return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`
@@ -25,7 +24,6 @@ export function utcTime(ms: number): string {
 
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 
-/** `Mon Nov 30`, the Monday after the week that starts on `week` (`YYYY-MM-DD`). */
 export function weekEnds(week: string): string {
   const next = new Date(Date.parse(`${week}T00:00:00Z`) + 7 * 86_400_000)
   return `${DAYS[next.getUTCDay()]} ${MONTHS[next.getUTCMonth()]} ${next.getUTCDate()}`
