@@ -8,73 +8,69 @@ export interface HomeSettings {
 
 const n = (value: number) => value.toLocaleString("en-US")
 
+/** `gh run watch` fetches the run and its jobs every 3 seconds. */
+export const WATCH_REQUESTS_PER_HOUR = 2 * (3600 / 3)
+
+/** GitHub's REST API limit for a signed-in user. */
+export const REST_LIMIT = 5000
+
 export function homePage({ free, delayMinutes, login }: HomeSettings): Html {
   const body = html` <div class="wrap">
     <section class="hero">
       <div>
-        <span class="label accent">GitHub Actions → your agents</span>
-        <h1>Know when CI finishes.<br />Stop polling GitHub.</h1>
+        <span class="label accent">Why gh-lookout</span>
+        <h1>Agents waiting for CI use up your GitHub API limit.</h1>
         <p class="lead">
-          gh-lookout receives GitHub's <code>workflow_run</code> webhooks and wakes every
-          <code class="nowrap">gh lookout wait</code> on your machines. Agents waiting for CI make
-          no API calls, so they never use up your rate limit.
+          <code class="nowrap">gh run watch</code> asks GitHub for the run and its jobs every 3
+          seconds: ${n(WATCH_REQUESTS_PER_HOUR)} requests an hour for each agent that waits. Three
+          agents waiting at once pass the ${n(REST_LIMIT)}-an-hour limit, and then every
+          <code>gh</code> command fails until the hour resets.
+        </p>
+        <p class="answer">
+          gh-lookout lets GitHub tell you instead. One daemon receives GitHub's webhooks, and every
+          <code class="nowrap">gh lookout wait</code> wakes the moment CI finishes, with no API
+          requests while it waits.
         </p>
         <div class="actions">
           <a class="btn lg primary" href="${INSTALL_URL}"
             >${icon("github")}Install the GitHub App</a
           >
-          <a class="btn lg" href="${REPO_URL}#readme">Read the docs</a>
+          <a class="btn lg" href="#how-it-works">See how it works</a>
         </div>
         <p class="fine">
           Free for ${n(free)} completed runs a month · No limit for sponsors · Apache-2.0
         </p>
       </div>
-      <div class="term" aria-label="Example terminal session">
-        <div class="term-bar"><i></i><i></i><i></i><span>agent@helios</span></div>
-        <pre><span class="p">$</span> git push
-<span class="p">$</span> gh lookout wait conao3/gh-lookout f5c4255
-conao3/gh-lookout f5c4255 <span class="g">success</span>
-  CI <span class="g">success</span> <span class="b">…/actions/runs/46111336090</span>
-  Release <span class="g">success</span> <span class="b">…/actions/runs/46111652418</span>
-<span class="p">$</span> echo $?
-0</pre>
-      </div>
+      <figure class="chart" aria-label="API requests in one hour with three agents waiting for CI">
+        <figcaption>REST API requests in one hour, 3 agents waiting for CI</figcaption>
+        <div class="chart-row">
+          <span class="chart-name"><code>gh run watch</code></span>
+          <div class="chart-track">
+            <span class="chart-bar over"></span><span class="chart-limit"></span>
+            <span class="chart-limit-label">limit ${n(REST_LIMIT)}</span>
+          </div>
+          <span class="chart-value num">${n(3 * WATCH_REQUESTS_PER_HOUR)}</span>
+        </div>
+        <div class="chart-row">
+          <span class="chart-name"><code>gh lookout wait</code></span>
+          <div class="chart-track">
+            <span class="chart-bar zero"></span><span class="chart-limit"></span>
+          </div>
+          <span class="chart-value num">0</span>
+        </div>
+        <p class="chart-note">
+          Lower is better. <code>gh run watch</code> makes 2 requests per refresh (<a
+            href="https://github.com/cli/cli/blob/v2.105.0/pkg/cmd/run/watch/watch.go#L231-L241"
+            >source</a
+          >); the limit is ${n(REST_LIMIT)} requests an hour for a signed-in user (<a
+            href="https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api"
+            >GitHub Docs</a
+          >).
+        </p>
+      </figure>
     </section>
-
-    <section class="steps" aria-label="Set up in three steps">
-      <div class="box">
-        <div class="box-body">
-          <div class="step-title"><span class="step-n">1</span>Install the GitHub App</div>
-          <p class="muted">Pick the repositories to watch. It reads Actions and metadata only.</p>
-          <a class="btn" href="${INSTALL_URL}">${icon("github")}github.com/apps/gh-lookout</a>
-        </div>
-      </div>
-      <div class="box">
-        <div class="box-body">
-          <div class="step-title"><span class="step-n">2</span>Run the daemon</div>
-          <p class="muted">Expose it over HTTPS, for example with Tailscale Funnel.</p>
-          <code class="step-code"
-            >gh extension install conao3/gh-lookout<br />gh lookout serve</code
-          >
-        </div>
-      </div>
-      <div class="box">
-        <div class="box-body">
-          <div class="step-title"><span class="step-n">3</span>Register its URL</div>
-          <p class="muted">
-            Sign in with GitHub, enter <code>https://…/relay</code> and save the secret you get.
-          </p>
-          ${
-            login
-              ? html`<a class="btn dark" href="/account">Go to your account</a>`
-              : html`<a class="btn dark" href="/signin">${icon("github")}Sign in with GitHub</a>`
-          }
-        </div>
-      </div>
-    </section>
-
     <section class="section" id="how-it-works">
-      <div class="eyebrow">Architecture</div>
+      <div class="eyebrow">The fix</div>
       <h2>How it works</h2>
       <p>
         GitHub sends each workflow run to the relay once. The relay forwards it to your daemon, and
@@ -106,6 +102,62 @@ conao3/gh-lookout f5c4255 <span class="g">success</span>
             <code>gh lookout wait</code> exits 0 on success, 1 on failure, 2 on timeout, 3 with no
             CI
           </p>
+        </div>
+      </div>
+      <div class="demo">
+        <div>
+          <h3>What your agent runs</h3>
+          <p class="muted">
+            After a push, the agent runs one command. It returns when every workflow of the commit
+            has finished, with exit code 0 on success, 1 on failure, 2 on timeout and 3 when the
+            commit has no CI.
+          </p>
+        </div>
+        <div class="term" aria-label="Example terminal session">
+          <div class="term-bar"><i></i><i></i><i></i><span>agent@helios</span></div>
+          <pre><span class="p">$</span> git push
+<span class="p">$</span> gh lookout wait conao3/gh-lookout f5c4255
+conao3/gh-lookout f5c4255 <span class="g">success</span>
+  CI <span class="g">success</span> <span class="b">…/actions/runs/46111336090</span>
+  Release <span class="g">success</span> <span class="b">…/actions/runs/46111652418</span>
+<span class="p">$</span> echo $?
+0</pre>
+        </div>
+      </div>
+    </section>
+    <section class="section" id="set-up">
+      <div class="eyebrow">Set up</div>
+      <h2>Three steps</h2>
+      <p>Install the App, run the daemon where your agents run, and tell the relay where it is.</p>
+      <div class="steps">
+        <div class="box">
+          <div class="box-body">
+            <div class="step-title"><span class="step-n">1</span>Install the GitHub App</div>
+            <p class="muted">Pick the repositories to watch. It reads Actions and metadata only.</p>
+            <a class="btn" href="${INSTALL_URL}">${icon("github")}github.com/apps/gh-lookout</a>
+          </div>
+        </div>
+        <div class="box">
+          <div class="box-body">
+            <div class="step-title"><span class="step-n">2</span>Run the daemon</div>
+            <p class="muted">Expose it over HTTPS, for example with Tailscale Funnel.</p>
+            <code class="step-code"
+              >gh extension install conao3/gh-lookout<br />gh lookout serve</code
+            >
+          </div>
+        </div>
+        <div class="box">
+          <div class="box-body">
+            <div class="step-title"><span class="step-n">3</span>Register its URL</div>
+            <p class="muted">
+              Sign in with GitHub, enter <code>https://…/relay</code> and save the secret you get.
+            </p>
+            ${
+              login
+                ? html`<a class="btn dark" href="/account">Go to your account</a>`
+                : html`<a class="btn dark" href="/signin">${icon("github")}Sign in with GitHub</a>`
+            }
+          </div>
         </div>
       </div>
     </section>

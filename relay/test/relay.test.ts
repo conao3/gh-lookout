@@ -492,6 +492,8 @@ describe("pages", () => {
     expect(page).toContain("Free for 3,000 completed runs a month")
     expect(page).toContain("https://github.com/apps/gh-lookout/installations/new")
     expect(page).toContain('id="pricing"')
+    expect(page).toContain("Agents waiting for CI use up your GitHub API limit.")
+    expect(page.indexOf('id="how-it-works"')).toBeLessThan(page.indexOf('id="set-up"'))
     expect(page).not.toContain("style=")
   })
 

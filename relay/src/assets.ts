@@ -110,8 +110,25 @@ form.inline { display: inline; margin: 0; }
 .hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 520px); gap: 48px; padding: 80px 0 0; align-items: start; }
 .hero h1 { font-size: 2.5rem; margin: 16px 0; letter-spacing: -0.01em; }
 .lead { font-size: 1rem; color: var(--fg-muted); margin: 0 0 24px; max-width: 560px; }
+.answer { font-size: 1rem; margin: 0 0 24px; max-width: 560px; padding: 0 0 0 16px; border-left: 3px solid var(--success-btn); }
 .actions { display: flex; gap: 12px; flex-wrap: wrap; margin: 0 0 16px; }
 .fine { font-size: 0.75rem; color: var(--fg-muted); margin: 0; }
+.chart { margin: 0; border: 1px solid var(--border); border-radius: 12px; padding: 24px; display: grid; gap: 20px; }
+.chart figcaption { font-weight: 600; margin: 0 0 12px; }
+.chart-row { display: grid; grid-template-columns: 128px minmax(0, 1fr) 56px; gap: 12px; align-items: center; }
+.chart-name code { font-size: 0.75rem; }
+.chart-track { position: relative; height: 24px; background: var(--bg-muted); border-radius: 4px; }
+.chart-bar { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 4px; }
+.chart-bar.over { width: 90%; background: var(--danger); }
+.chart-bar.zero { width: 2px; background: var(--success-btn); }
+.chart-limit { position: absolute; left: 62.5%; top: -6px; bottom: -6px; border-left: 2px dashed var(--fg); }
+.chart-limit-label { position: absolute; left: 62.5%; top: -24px; transform: translateX(-50%); font-size: 0.75rem; color: var(--fg-muted); white-space: nowrap; }
+.chart-value { font-weight: 600; text-align: right; }
+.chart-note { margin: 0; font-size: 0.75rem; color: var(--fg-muted); }
+.demo { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 560px); gap: 48px; align-items: center; margin-top: 48px; }
+.demo h3 { margin: 0 0 8px; font-size: 1rem; }
+.demo p { margin: 0; }
+.section .steps { padding-top: 0; }
 .steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; padding: 64px 0 0; }
 .steps .box { background: var(--bg-muted); border-color: transparent; border-radius: 12px; }
 .steps .box-body { padding: 24px; }
@@ -222,6 +239,7 @@ input:focus-visible, select:focus-visible, .btn:focus-visible, summary:focus-vis
   .stats { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .stats .stat:first-child { grid-column: 1 / -1; }
   .hero { grid-template-columns: minmax(0, 1fr); gap: 32px; }
+  .demo { grid-template-columns: minmax(0, 1fr); gap: 24px; }
 }
 @media (max-width: 767.98px) {
   .wrap { padding: 0 16px; }
@@ -230,6 +248,9 @@ input:focus-visible, select:focus-visible, .btn:focus-visible, summary:focus-vis
   .menu { display: block; }
   .hero { padding-top: 24px; }
   .hero h1 { font-size: 2rem; }
+  .chart { padding: 20px; }
+  .chart-row { grid-template-columns: minmax(0, 1fr) 48px; }
+  .chart-name { grid-column: 1 / -1; }
   .actions .btn { width: 100%; }
   .steps, .plans, .faq { grid-template-columns: minmax(0, 1fr); }
   .steps { padding-top: 32px; }

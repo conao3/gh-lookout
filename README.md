@@ -25,7 +25,9 @@
 
 # gh-lookout
 
-gh-lookout receives GitHub webhooks in one place and wakes the agents and scripts that wait for CI. Instead of every agent polling the GitHub API with `gh run watch`, one daemon (`gh lookout serve`) receives the `workflow_run` webhooks of a GitHub App, keeps the CI state of each commit, and runs the commands you configure. Agents wait on the daemon with `gh lookout wait`, so waiting makes no GitHub API requests.
+Agents that wait for CI with `gh run watch` use up your GitHub API limit. `gh run watch` fetches the run and its jobs every 3 seconds ([source](https://github.com/cli/cli/blob/v2.105.0/pkg/cmd/run/watch/watch.go#L231-L241)), which is 2,400 requests an hour for each waiting agent. Three agents waiting at once pass the [5,000-an-hour limit](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api), and then every `gh` command fails until the hour resets.
+
+gh-lookout lets GitHub tell you instead. One daemon (`gh lookout serve`) receives the `workflow_run` webhooks of a GitHub App, keeps the CI state of each commit, and runs the commands you configure. Agents wait on the daemon with `gh lookout wait`, so waiting makes no GitHub API requests.
 
 The daemon calls the GitHub API only when it starts: it fetches the workflow runs that finished while it was stopped.
 
