@@ -145,6 +145,7 @@ struct WaitQuery {
     sha: String,
     #[serde(default)]
     timeout: u64,
+    since: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,6 +174,7 @@ async fn api_wait(
                 repo: q.repo,
                 sha: q.sha,
                 timeout,
+                since: q.since,
             },
         )
         .await,
@@ -203,6 +205,9 @@ pub enum Request {
         repo: String,
         sha: String,
         timeout: u64,
+        /// When the waiter started, in seconds since the epoch; the time of this request when absent.
+        #[serde(default)]
+        since: Option<u64>,
     },
     Status {
         repo: Option<String>,
@@ -251,7 +256,12 @@ async fn answer(engine: Arc<Engine>, stream: UnixStream) -> Result<()> {
 
 pub async fn handle(engine: &Arc<Engine>, request: Request) -> Response {
     match request {
-        Request::Wait { repo, sha, timeout } => match wait(engine, &repo, &sha, timeout).await {
+        Request::Wait {
+            repo,
+            sha,
+            timeout,
+            since,
+        } => match wait(engine, &repo, &sha, timeout, since).await {
             Ok(state) => Response::Commit(state),
             Err(err) => Response::Error(format!("{err:#}")),
         },
@@ -274,10 +284,16 @@ pub async fn handle(engine: &Arc<Engine>, request: Request) -> Response {
     }
 }
 
-async fn wait(engine: &Arc<Engine>, repo: &str, sha: &str, timeout: u64) -> Result<CommitState> {
+async fn wait(
+    engine: &Arc<Engine>,
+    repo: &str,
+    sha: &str,
+    timeout: u64,
+    since: Option<u64>,
+) -> Result<CommitState> {
     anyhow::ensure!(sha.len() >= 7, "the commit must have at least 7 characters");
-    let start = now();
-    let deadline = start + timeout;
+    let start = since.map_or_else(now, |since| since.min(now()));
+    let deadline = now() + timeout;
     loop {
         let notified = engine.changed.notified();
         let state = engine.commit_state(repo, sha, start, now())?;

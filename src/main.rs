@@ -178,9 +178,19 @@ async fn serve(path: &Path) -> Result<()> {
 /// Wait through the endpoint; over HTTP, repeat bounded requests until the outcome is known.
 async fn wait(endpoint: &Endpoint, repo: String, sha: String, timeout: u64) -> Result<Response> {
     let Endpoint::Http(_) = endpoint else {
-        return request(endpoint, &Request::Wait { repo, sha, timeout }).await;
+        return request(
+            endpoint,
+            &Request::Wait {
+                repo,
+                sha,
+                timeout,
+                since: None,
+            },
+        )
+        .await;
     };
-    let deadline = now() + timeout;
+    let since = now();
+    let deadline = since + timeout;
     loop {
         let chunk = deadline.saturating_sub(now()).min(server::HTTP_WAIT_LIMIT);
         let response = request(
@@ -189,6 +199,7 @@ async fn wait(endpoint: &Endpoint, repo: String, sha: String, timeout: u64) -> R
                 repo: repo.clone(),
                 sha: sha.clone(),
                 timeout: chunk,
+                since: Some(since),
             },
         )
         .await?;
@@ -214,11 +225,22 @@ async fn request_http(url: &str, request: &Request) -> Result<Response> {
         .timeout(std::time::Duration::from_secs(server::HTTP_WAIT_LIMIT + 30))
         .build()?;
     let builder = match request {
-        Request::Wait { repo, sha, timeout } => client.get(format!("{url}/api/wait")).query(&[
-            ("repo", repo.clone()),
-            ("sha", sha.clone()),
-            ("timeout", timeout.to_string()),
-        ]),
+        Request::Wait {
+            repo,
+            sha,
+            timeout,
+            since,
+        } => {
+            let mut query = vec![
+                ("repo", repo.clone()),
+                ("sha", sha.clone()),
+                ("timeout", timeout.to_string()),
+            ];
+            if let Some(since) = since {
+                query.push(("since", since.to_string()));
+            }
+            client.get(format!("{url}/api/wait")).query(&query)
+        }
         Request::Status { repo, sha } => {
             let mut query = Vec::new();
             if let Some(repo) = repo {

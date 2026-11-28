@@ -353,6 +353,21 @@ async fn a_client_on_another_host_waits_over_http() {
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&output.stdout).contains(REPO));
+
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 10;
+    let body = reqwest::get(format!(
+        "http://127.0.0.1:{api_port}/api/wait?repo={REPO}&sha=fedcba9&timeout=1&since={started}"
+    ))
+    .await
+    .unwrap()
+    .text()
+    .await
+    .unwrap();
+    assert!(body.contains("no_ci"), "{body}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
