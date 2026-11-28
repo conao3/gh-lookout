@@ -38,7 +38,7 @@ export function homePage({ free, delayMinutes, login }: HomeSettings): Html {
           <a class="btn lg" href="#how-it-works">See how it works</a>
         </div>
         <p class="fine">
-          Free for ${n(free)} completed runs a month, with no limit for sponsors. Open source under
+          Free for ${n(free)} completed runs a week, with no limit for sponsors. Open source under
           Apache-2.0.
         </p>
       </div>
@@ -176,12 +176,12 @@ conao3/gh-lookout f5c4255 <span class="g">success</span>
           <div class="price">$0</div>
           <ul>
             <li>
-              ${icon("check")}<span>${n(free)} completed runs per installation each month</span>
+              ${icon("check")}<span>${n(free)} completed runs per installation each week</span>
             </li>
             <li>
               ${icon("check")}<span
-                >After that, deliveries arrive ${delayMinutes} minutes late until the month ends
-                (UTC)</span
+                >After that, deliveries arrive ${delayMinutes} minutes late until the week ends
+                (Monday 00:00 UTC)</span
               >
             </li>
             <li>${icon("check")}<span>Retries for 3 days if your daemon is down</span></li>
@@ -233,7 +233,7 @@ conao3/gh-lookout f5c4255 <span class="g">success</span>
         <div>
           <h3>What does the relay keep?</h3>
           <p>
-            Your endpoint, a secret, this month's count, the last 50 deliveries and the ones waiting
+            Your endpoint, a secret, this week's count, the last 50 deliveries and the ones waiting
             to be sent. The App can read Actions and metadata only, never your code.
           </p>
         </div>

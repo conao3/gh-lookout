@@ -110,24 +110,26 @@ export function parseWorkflowRun(
   }
 }
 
-/** The month a time falls in, as `YYYY-MM` in UTC. */
-export function monthOf(ms: number): string {
-  return new Date(ms).toISOString().slice(0, 7)
+/** The week a time falls in, as the date (`YYYY-MM-DD`) of its Monday in UTC. */
+export function weekOf(ms: number): string {
+  const day = new Date(ms).getUTCDay()
+  const monday = Math.floor(ms / 86_400_000) - ((day + 6) % 7)
+  return new Date(monday * 86_400_000).toISOString().slice(0, 10)
 }
 
 export interface Plan {
-  /** Completed runs counted this month after this run. */
+  /** Completed runs counted this week after this run. */
   count: number
   /** When to deliver, in milliseconds since the epoch. */
   dueAt: number
   delayed: boolean
-  /** Whether this delivery carries the monthly notice. */
+  /** Whether this delivery carries the weekly notice. */
   notice: boolean
 }
 
 /**
  * Decide how to deliver a run. Only completed runs count toward the free quota. A sponsor's
- * runs are never delayed; others' runs are delayed once the month's completed runs exceed `free`.
+ * runs are never delayed; others' runs are delayed once the week's completed runs exceed `free`.
  */
 export function plan(args: {
   run: RunRecord
@@ -162,7 +164,7 @@ export function queueKey(dueAt: number, delivery: string): string {
 
 export function noticeText(maintainer: string, free: number, delaySeconds: number): string {
   return (
-    `gh-lookout relay: this installation passed ${free} completed runs this month, ` +
+    `gh-lookout relay: this installation passed ${free} completed runs this week, ` +
     `so notifications are delayed by ${Math.round(delaySeconds / 60)} minutes. ` +
     `Sponsor https://github.com/sponsors/${maintainer} to remove the delay.`
   )

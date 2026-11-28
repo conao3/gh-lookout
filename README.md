@@ -71,7 +71,7 @@ Instead of creating your own GitHub App, you can use the relay at <https://looko
 
 4. Restart the daemon and press "Send a test delivery". The page shows the version your daemon answers with.
 
-The account page shows this month's count, whether deliveries are delayed, the last 50 deliveries and whether your daemon answered. Each installation gets 3,000 completed runs a month without delay; after that, deliveries arrive 10 minutes late until the month ends. [Sponsors](https://github.com/sponsors/conao3) are never delayed.
+The account page shows this week's count, whether deliveries are delayed, the last 50 deliveries and whether your daemon answered. Each installation gets 500 completed runs a week without delay; after that, deliveries arrive 10 minutes late until the week ends (Monday 00:00 UTC). [Sponsors](https://github.com/sponsors/conao3) are never delayed.
 
 ## Configuration
 

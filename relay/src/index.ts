@@ -58,7 +58,7 @@ const STATE_COOKIE = "lookout_oauth_state"
 export interface Env {
   INSTALLATIONS: DurableObjectNamespace<Installation>
   SPONSORS: DurableObjectNamespace<Sponsors>
-  FREE_COMPLETED_PER_MONTH: string
+  FREE_COMPLETED_PER_WEEK: string
   DELAY_SECONDS: string
   MAINTAINER: string
   PUBLIC_URL: string
@@ -106,7 +106,7 @@ export class Installation extends DurableObject<Env> {
     return new InstallationCore(
       store(this.ctx.storage),
       {
-        free: Number(this.env.FREE_COMPLETED_PER_MONTH),
+        free: Number(this.env.FREE_COMPLETED_PER_WEEK),
         delaySeconds: Number(this.env.DELAY_SECONDS),
         maintainer: this.env.MAINTAINER,
       },
@@ -465,7 +465,7 @@ export default {
     if (path === "/") {
       return htmlResponse(
         homePage({
-          free: Number(env.FREE_COMPLETED_PER_MONTH),
+          free: Number(env.FREE_COMPLETED_PER_WEEK),
           delayMinutes: Math.round(Number(env.DELAY_SECONDS) / 60),
           login: session?.login ?? null,
         }),

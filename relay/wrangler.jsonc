@@ -8,7 +8,7 @@
   "preview_urls": false,
   "routes": [{ "pattern": "lookout.conao3.com", "custom_domain": true }],
   "vars": {
-    "FREE_COMPLETED_PER_MONTH": "3000",
+    "FREE_COMPLETED_PER_WEEK": "500",
     "DELAY_SECONDS": "600",
     "MAINTAINER": "conao3",
     "PUBLIC_URL": "https://lookout.conao3.com",

@@ -3,7 +3,7 @@ import {
   type PingResult,
   type RelayDelivery,
   type RunRecord,
-  monthOf,
+  weekOf,
   noticeText,
   plan,
   queueKey,
@@ -70,7 +70,7 @@ export interface Settings {
 /** Everything the account page shows for one installation. */
 export interface Overview {
   registration: { endpoint: string; registeredAt: number | null } | null
-  month: string
+  week: string
   count: number
   free: number
   delaySeconds: number
@@ -92,7 +92,7 @@ function newSecret(): string {
   return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("")
 }
 
-/** One GitHub App installation: its endpoint, its monthly count, its queue and its records. */
+/** One GitHub App installation: its endpoint, its weekly count, its queue and its records. */
 export class InstallationCore {
   constructor(
     private store: Store,
@@ -140,10 +140,10 @@ export class InstallationCore {
   async accept(delivery: string, run: RunRecord, account: Account, now: number): Promise<boolean> {
     const registration = await this.store.get<Registration>("registration")
     if (!registration) return false
-    const month = monthOf(now)
-    const countBefore = (await this.store.get<number>(`count:${month}`)) ?? 0
+    const week = weekOf(now)
+    const countBefore = (await this.store.get<number>(`count:${week}`)) ?? 0
     const sponsor = await this.isSponsor(account)
-    const noticed = (await this.store.get<boolean>(`noticed:${month}`)) ?? false
+    const noticed = (await this.store.get<boolean>(`noticed:${week}`)) ?? false
     const decided = plan({
       run,
       countBefore,
@@ -153,8 +153,8 @@ export class InstallationCore {
       noticed,
       now,
     })
-    await this.store.put(`count:${month}`, decided.count)
-    if (decided.notice) await this.store.put(`noticed:${month}`, true)
+    await this.store.put(`count:${week}`, decided.count)
+    if (decided.notice) await this.store.put(`noticed:${week}`, true)
     const record = recordKey(now, delivery)
     await this.store.put(record, {
       delivery,
@@ -274,8 +274,8 @@ export class InstallationCore {
 
   async overview(now: number): Promise<Overview> {
     const registration = await this.store.get<Registration>("registration")
-    const month = monthOf(now)
-    const count = (await this.store.get<number>(`count:${month}`)) ?? 0
+    const week = weekOf(now)
+    const count = (await this.store.get<number>(`count:${week}`)) ?? 0
     const sponsor = registration ? await this.isSponsor(registration.account) : false
     const queued = await this.store.list<Queued>({ prefix: "q:" })
     const firstKey = queued.keys().next().value
@@ -284,7 +284,7 @@ export class InstallationCore {
       registration: registration
         ? { endpoint: registration.endpoint, registeredAt: registration.registeredAt ?? null }
         : null,
-      month,
+      week,
       count,
       free: this.settings.free,
       delaySeconds: this.settings.delaySeconds,

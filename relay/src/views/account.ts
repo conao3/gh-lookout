@@ -23,11 +23,12 @@ export function utcTime(ms: number): string {
   return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`
 }
 
-/** `Dec 1, 00:00 UTC`, the start of the month after `month` (`YYYY-MM`). */
-export function resetsAt(month: string): string {
-  const [year, mon] = month.split("-").map(Number)
-  const next = new Date(Date.UTC(year ?? 1970, mon ?? 1, 1))
-  return `${MONTHS[next.getUTCMonth()]} ${next.getUTCDate()}, 00:00 UTC`
+const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+/** `Mon Nov 30`, the Monday after the week that starts on `week` (`YYYY-MM-DD`). */
+export function weekEnds(week: string): string {
+  const next = new Date(Date.parse(`${week}T00:00:00Z`) + 7 * 86_400_000)
+  return `${DAYS[next.getUTCDay()]} ${MONTHS[next.getUTCMonth()]} ${next.getUTCDate()}`
 }
 
 export function flashBox(flash: Flash): Html {
@@ -189,11 +190,8 @@ function installationSection(entry: AccountEntry, index: number): Html {
         ? html`<div class="flash attention">
             ${icon("alert")}
             <div>
-              <b
-                >Deliveries are ${delayMinutes} minutes late until
-                ${resetsAt(o.month).replace(", 00:00 UTC", "")}.</b
-              >
-              This installation passed ${n(o.free)} completed runs this month.
+              <b>Deliveries are ${delayMinutes} minutes late until ${weekEnds(o.week)}.</b>
+              This installation passed ${n(o.free)} completed runs this week.
               <a href="https://github.com/sponsors/conao3">Sponsor conao3</a> to remove the delay.
             </div>
           </div>`
@@ -201,7 +199,7 @@ function installationSection(entry: AccountEntry, index: number): Html {
     }
     <div class="stats">
       <div class="stat">
-        <div class="k">This month</div>
+        <div class="k">This week</div>
         <div class="hero-num num">${n(o.count)}<small>of ${n(o.free)} completed runs</small></div>
         <progress
           class="meter${over ? " over" : ""}"
@@ -211,7 +209,7 @@ function installationSection(entry: AccountEntry, index: number): Html {
           ${n(o.count)} of ${n(o.free)}
         </progress>
         <p class="sub">
-          Resets ${resetsAt(o.month)}.
+          Resets ${weekEnds(o.week)}, 00:00 UTC.
           ${o.sponsor ? "Sponsors are never delayed." : `Over ${n(o.free)}, deliveries arrive ${delayMinutes} minutes late.`}
         </p>
       </div>

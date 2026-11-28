@@ -8,7 +8,7 @@ import {
   type Store,
 } from "../src/core.ts"
 import {
-  monthOf,
+  weekOf,
   parseWorkflowRun,
   pingMessage,
   plan,
@@ -21,7 +21,7 @@ import {
 import { appJwt, readSession, signSession } from "../src/github.ts"
 import { escapeHtml, html } from "../src/html.ts"
 import { clearCookie, readCookieSession, sameOrigin, sessionCookie } from "../src/session.ts"
-import { accountPage, resetsAt, secretPage, utcTime } from "../src/views/account.ts"
+import { accountPage, secretPage, utcTime, weekEnds } from "../src/views/account.ts"
 import { homePage } from "../src/views/home.ts"
 
 class MemoryStore implements Store {
@@ -200,9 +200,11 @@ describe("parsing and planning", () => {
     expect(retryAfter(1, 0, 3 * 24 * 3600 * 1000 + 1)).toBeNull()
   })
 
-  test("queue keys sort by due time and months are UTC", () => {
+  test("queue keys sort by due time and weeks start on Monday in UTC", () => {
     expect(queueKey(9, "a") < queueKey(10, "a")).toBe(true)
-    expect(monthOf(Date.UTC(2026, 0, 31, 23, 59))).toBe("2026-01")
+    expect(weekOf(Date.UTC(2026, 10, 29, 23, 59))).toBe("2026-11-23")
+    expect(weekOf(Date.UTC(2026, 10, 30, 0, 0))).toBe("2026-11-30")
+    expect(weekOf(Date.UTC(2027, 0, 1, 12, 0))).toBe("2026-12-28")
   })
 })
 
@@ -483,13 +485,13 @@ describe("pages", () => {
 
   test("times are UTC", () => {
     expect(utcTime(Date.UTC(2026, 10, 28, 5, 25, 52))).toBe("Nov 28 05:25:52")
-    expect(resetsAt("2026-11")).toBe("Dec 1, 00:00 UTC")
-    expect(resetsAt("2026-12")).toBe("Jan 1, 00:00 UTC")
+    expect(weekEnds("2026-11-23")).toBe("Mon Nov 30")
+    expect(weekEnds("2026-12-28")).toBe("Mon Jan 4")
   })
 
   test("the top page shows the quota and the install link", () => {
-    const page = homePage({ free: 3000, delayMinutes: 10, login: null }).value
-    expect(page).toContain("Free for 3,000 completed runs a month")
+    const page = homePage({ free: 500, delayMinutes: 10, login: null }).value
+    expect(page).toContain("Free for 500 completed runs a week")
     expect(page).toContain("https://github.com/apps/gh-lookout/installations/new")
     expect(page).toContain('id="pricing"')
     expect(page).toContain("Agents waiting for CI use up your GitHub API limit.")
@@ -505,7 +507,7 @@ describe("pages", () => {
           installation: { id: 3, account, allRepositories: false },
           overview: {
             registration: { endpoint: 'https://a.test/relay?"x', registeredAt: 0 },
-            month: "2026-11",
+            week: "2026-11-23",
             count: 3214,
             free: 3000,
             delaySeconds: 600,
@@ -534,7 +536,7 @@ describe("pages", () => {
       null,
     ).value.replace(/\s+/g, " ")
     expect(page).toContain("https://a.test/relay?&quot;x")
-    expect(page).toContain("Deliveries are 10 minutes late until Dec 1.")
+    expect(page).toContain("Deliveries are 10 minutes late until Mon Nov 30.")
     expect(page).toContain("Not answering")
     expect(page).toContain("Danger zone")
     expect(page).toContain("retrying, 2 tries")
