@@ -1,3 +1,27 @@
+<p align="center">
+  <img src="docs/assets/banner.png" alt="gh-lookout: receive GitHub webhooks once and wake the agents waiting for CI" width="880">
+</p>
+
+<p align="center"><strong>Receive GitHub webhooks once and wake the agents waiting for CI</strong></p>
+
+<p align="center">
+  <a href="https://github.com/conao3/gh-lookout/releases/latest"><img src="https://img.shields.io/github/v/release/conao3/gh-lookout" alt="Latest release"></a>
+  <a href="https://github.com/conao3/gh-lookout/actions/workflows/ci.yml"><img src="https://github.com/conao3/gh-lookout/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/gh-lookout" alt="License: Apache-2.0"></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2024_edition-orange" alt="Rust 2024 edition"></a>
+  <a href="lean-toolchain"><img src="https://img.shields.io/badge/Lean-v4.35.0-blue" alt="Lean v4.35.0"></a>
+  <a href="https://github.com/conao3/gh-lookout/stargazers"><img src="https://img.shields.io/github/stars/conao3/gh-lookout?style=flat" alt="GitHub stars"></a>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> |
+  <a href="#set-up">Set up</a> |
+  <a href="#configuration">Configuration</a> |
+  <a href="#usage">Usage</a> |
+  <a href="#development">Development</a> |
+  <a href="https://github.com/conao3/gh-lookout/releases">Releases</a>
+</p>
+
 # gh-lookout
 
 gh-lookout receives GitHub webhooks in one place and wakes the agents and scripts that wait for CI. Instead of every agent polling the GitHub API with `gh run watch`, one daemon (`gh lookout serve`) receives the `workflow_run` webhooks of a GitHub App, keeps the CI state of each commit, and runs the commands you configure. Agents wait on the daemon with `gh lookout wait`, so waiting makes no GitHub API requests.
@@ -64,7 +88,7 @@ A hook runs its command, without a shell, when its `when` matches:
 | `branch`, `workflow` | exact name |
 | `conclusion` | any of the listed conclusions; an empty list matches all |
 
-In the command, `{event}`, `{repo}`, `{sha}`, `{sha_short}`, `{branch}`, `{workflow}`, `{conclusion}` and `{url}` are replaced with their values, and the same values are in the environment as `LOOKOUT_EVENT`, `LOOKOUT_REPO` and so on. For `commit_completed`, `{conclusion}` is `success` or `failure`, and `{workflow}` and `{url}` are those of a failed run, if any.
+gh-lookout replaces `{event}`, `{repo}`, `{sha}`, `{sha_short}`, `{branch}`, `{workflow}`, `{conclusion}` and `{url}` in the command with their values, and puts the same values in the environment as `LOOKOUT_EVENT`, `LOOKOUT_REPO` and so on. For `commit_completed`, `{conclusion}` is `success` or `failure`, and `{workflow}` and `{url}` are those of a failed run, if any.
 
 ### Other hosts
 
@@ -89,7 +113,7 @@ gh lookout status conao3/gh-lookout
 
 ## Development
 
-The decisions (which attempts of a run count, when a commit's CI is finished, whether a hook matches) are written in Lean in `src/model.rs`, proved, and turned into Rust with [leanfran](https://github.com/conao3/lean-leanfran). `audit/` checks with [leanassay](https://github.com/conao3/lean-leanassay) that the theorems reject broken versions of these functions.
+`src/model.rs` holds the decisions (which attempts of a run count, when a commit's CI is finished, whether a hook matches) as Lean code with proofs, and [leanfran](https://github.com/conao3/lean-leanfran) turns that code into Rust. `audit/` checks with [leanassay](https://github.com/conao3/lean-leanassay) that the theorems reject broken versions of these functions.
 
 ```sh
 nix develop --command make check
