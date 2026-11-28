@@ -1,9 +1,40 @@
 import { DurableObject } from "cloudflare:workers"
 import * as z from "zod"
-import { InstallationCore, SponsorsCore, type Store } from "./core.ts"
-import { type Account, type RunRecord, parseWorkflowRun, verify } from "./lib.ts"
-import { appJwt, installationToken, isSponsoredBy, signSession, readSession } from "./github.ts"
-import { page, escapeHtml } from "./html.ts"
+import { SCRIPT, STYLE } from "./assets.ts"
+import {
+  InstallationCore,
+  type Overview,
+  type SendResult,
+  SponsorsCore,
+  type Store,
+} from "./core.ts"
+import { appJwt, installationToken, isSponsoredBy } from "./github.ts"
+import { INSTALL_URL, asset, html, htmlResponse, icon } from "./html.ts"
+import {
+  type Account,
+  type PingResult,
+  type RunRecord,
+  parseWorkflowRun,
+  pingMessage,
+  verify,
+} from "./lib.ts"
+import {
+  type Session,
+  type SessionInstallation,
+  SESSION_SECONDS,
+  clearCookie,
+  readCookieSession,
+  sameOrigin,
+  sessionCookie,
+} from "./session.ts"
+import {
+  type AccountEntry,
+  type Flash,
+  accountPage,
+  errorPage,
+  secretPage,
+} from "./views/account.ts"
+import { homePage } from "./views/home.ts"
 
 const AccountSchema = z.object({ id: z.number(), login: z.string() })
 const InstallationEvent = z.object({
@@ -15,20 +46,14 @@ const SponsorshipEvent = z.object({
   sponsorship: z.object({ sponsor: AccountSchema }),
 })
 const TokenResponse = z.object({ access_token: z.string() })
+const UserResponse = z.object({ id: z.number(), login: z.string() })
 const InstallationList = z.object({
-  installations: z.array(z.object({ id: z.number(), account: AccountSchema })),
-})
-const Session = z.object({
-  installations: z.array(z.object({ id: z.number(), account: AccountSchema })),
-  exp: z.number(),
+  installations: z.array(
+    z.object({ id: z.number(), account: AccountSchema, repository_selection: z.string() }),
+  ),
 })
 
-type UserInstallation = z.infer<typeof Session>["installations"][number]
-
-function field(form: FormData, name: string): string {
-  const value = form.get(name)
-  return typeof value === "string" ? value : ""
-}
+const STATE_COOKIE = "lookout_oauth_state"
 
 export interface Env {
   INSTALLATIONS: DurableObjectNamespace<Installation>
@@ -57,16 +82,22 @@ function store(storage: DurableObjectStorage): Store {
   }
 }
 
-async function post(url: string, body: string, signature: string): Promise<boolean> {
+async function send(
+  url: string,
+  body: string,
+  headers: Record<string, string>,
+): Promise<SendResult> {
   try {
     const response = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Lookout-Signature-256": signature },
+      headers,
       body,
+      signal: AbortSignal.timeout(10_000),
     })
-    return response.ok
-  } catch {
-    return false
+    return { status: response.status, body: (await response.text()).slice(0, 1000) }
+  } catch (err) {
+    const name = err instanceof Error ? err.name : ""
+    return { error: name === "TimeoutError" ? "no answer within 10 seconds" : "could not connect" }
   }
 }
 
@@ -80,7 +111,7 @@ export class Installation extends DurableObject<Env> {
         maintainer: this.env.MAINTAINER,
       },
       (account) => this.env.SPONSORS.get(this.env.SPONSORS.idFromName("global")).isSponsor(account),
-      post,
+      send,
     )
   }
 
@@ -89,7 +120,27 @@ export class Installation extends DurableObject<Env> {
   }
 
   register(endpoint: string, account: Account): Promise<string> {
-    return this.core().register(endpoint, account)
+    return this.core().register(endpoint, account, Date.now())
+  }
+
+  setEndpoint(endpoint: string): Promise<boolean> {
+    return this.core().setEndpoint(endpoint)
+  }
+
+  rotate(): Promise<string | null> {
+    return this.core().rotate()
+  }
+
+  retryNow(): Promise<number> {
+    return this.core().retryNow(Date.now())
+  }
+
+  ping(): Promise<PingResult> {
+    return this.core().ping()
+  }
+
+  overview(): Promise<Overview> {
+    return this.core().overview(Date.now())
   }
 
   unregister(): Promise<void> {
@@ -161,104 +212,284 @@ async function sponsorsWebhook(request: Request, env: Env): Promise<Response> {
   return new Response(null, { status: 202 })
 }
 
-function authorizeUrl(env: Env): string {
+function redirect(location: string, cookies: string[] = []): Response {
+  const headers = new Headers({ Location: location })
+  for (const cookie of cookies) headers.append("Set-Cookie", cookie)
+  return new Response(null, { status: 303, headers })
+}
+
+function readCookie(request: Request, name: string): string | null {
+  for (const part of (request.headers.get("Cookie") ?? "").split(";")) {
+    const [key, ...rest] = part.trim().split("=")
+    if (key === name) return rest.join("=")
+  }
+  return null
+}
+
+function signIn(env: Env): Response {
+  const state = crypto.randomUUID()
   const url = new URL("https://github.com/login/oauth/authorize")
   url.searchParams.set("client_id", env.CLIENT_ID)
   url.searchParams.set("redirect_uri", `${env.PUBLIC_URL}/callback`)
-  return url.toString()
+  url.searchParams.set("state", state)
+  return redirect(url.toString(), [
+    `${STATE_COOKIE}=${state}; Path=/callback; HttpOnly; Secure; SameSite=Lax; Max-Age=600`,
+  ])
 }
 
+const githubHeaders = (token: string) => ({
+  Authorization: `Bearer ${token}`,
+  Accept: "application/vnd.github+json",
+  "User-Agent": "gh-lookout-relay",
+})
+
 async function callback(request: Request, env: Env): Promise<Response> {
-  const code = new URL(request.url).searchParams.get("code")
-  if (!code) return Response.redirect(authorizeUrl(env), 302)
+  const params = new URL(request.url).searchParams
+  const code = params.get("code")
+  if (!code) return signIn(env)
+  const fromInstall = params.has("setup_action")
+  if (
+    !fromInstall &&
+    (!params.get("state") || params.get("state") !== readCookie(request, STATE_COOKIE))
+  ) {
+    return signIn(env)
+  }
   const tokenResponse = await fetch("https://github.com/login/oauth/access_token", {
     method: "POST",
     headers: { Accept: "application/json", "Content-Type": "application/json" },
     body: JSON.stringify({ client_id: env.CLIENT_ID, client_secret: env.CLIENT_SECRET, code }),
   })
   const tokenResult = TokenResponse.safeParse(await tokenResponse.json())
-  const token = tokenResult.success ? tokenResult.data.access_token : null
-  if (!token) return page("Sign-in failed", "<p>GitHub did not return a token. Try again.</p>", 400)
-  const installationsResponse = await fetch(
-    "https://api.github.com/user/installations?per_page=100",
-    {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: "application/vnd.github+json",
-        "User-Agent": "gh-lookout-relay",
-      },
-    },
-  )
-  const list = InstallationList.safeParse(await installationsResponse.json())
-  const installations: UserInstallation[] = (list.success ? list.data.installations : []).map(
-    (i) => ({
-      id: i.id,
-      account: { id: i.account.id, login: i.account.login },
-    }),
-  )
-  if (installations.length === 0) {
-    return page(
-      "No installation",
-      "<p>Install the gh-lookout GitHub App first, then come back here.</p>",
+  if (!tokenResult.success) {
+    return htmlResponse(
+      errorPage(
+        null,
+        "Sign-in failed",
+        "GitHub did not return a token. Try again.",
+        html`<a class="btn dark" href="/signin">${icon("github")}Sign in with GitHub</a>`,
+      ),
       400,
     )
   }
-  const session = await signSession(env.SESSION_SECRET, {
-    installations,
-    exp: Date.now() + 3600 * 1000,
-  })
-  const options = installations
-    .map((i) => `<option value="${i.id}">${escapeHtml(i.account.login)}</option>`)
-    .join("")
-  return page(
-    "Register your daemon",
-    `<form method="post" action="/register">
-      <input type="hidden" name="session" value="${escapeHtml(session)}">
-      <label>Installation <select name="installation">${options}</select></label>
-      <label>Daemon endpoint <input name="endpoint" type="url" required placeholder="https://example.ts.net:10000/relay"></label>
-      <button type="submit">Register</button>
-    </form>`,
-  )
+  const token = tokenResult.data.access_token
+  const [user, list] = await Promise.all([
+    fetch("https://api.github.com/user", { headers: githubHeaders(token) }).then((r) => r.json()),
+    fetch("https://api.github.com/user/installations?per_page=100", {
+      headers: githubHeaders(token),
+    }).then((r) => r.json()),
+  ])
+  const userResult = UserResponse.safeParse(user)
+  const listResult = InstallationList.safeParse(list)
+  if (!userResult.success || !listResult.success) {
+    return htmlResponse(
+      errorPage(
+        null,
+        "Sign-in failed",
+        "GitHub did not answer as expected. Try again.",
+        html`<a class="btn dark" href="/signin">${icon("github")}Sign in with GitHub</a>`,
+      ),
+      502,
+    )
+  }
+  const session: Session = {
+    login: userResult.data.login,
+    userId: userResult.data.id,
+    installations: listResult.data.installations.map((i) => ({
+      id: i.id,
+      account: { id: i.account.id, login: i.account.login },
+      allRepositories: i.repository_selection === "all",
+    })),
+    exp: Date.now() + SESSION_SECONDS * 1000,
+  }
+  return redirect("/account", [
+    await sessionCookie(env.SESSION_SECRET, session),
+    `${STATE_COOKIE}=; Path=/callback; HttpOnly; Secure; SameSite=Lax; Max-Age=0`,
+  ])
 }
 
-async function register(request: Request, env: Env): Promise<Response> {
-  const form = await request.formData()
-  const session = await readSession(env.SESSION_SECRET, field(form, "session"), Session)
-  if (!session || session.exp < Date.now())
-    return page("Session expired", "<p>Sign in again.</p>", 401)
-  const chosen = session.installations.find((i) => String(i.id) === field(form, "installation"))
-  const endpoint = field(form, "endpoint")
-  if (!chosen) return page("Not allowed", "<p>That installation is not yours.</p>", 403)
-  if (!endpoint.startsWith("https://"))
-    return page("Bad endpoint", "<p>The endpoint must use https.</p>", 400)
-  const secret = await installation(env, chosen.id).register(endpoint, chosen.account)
-  return page(
-    "Registered",
-    `<p>Deliveries for <b>${escapeHtml(chosen.account.login)}</b> go to <code>${escapeHtml(endpoint)}</code>.</p>
-     <p>Save this secret now; it is shown only once. Put it in a file and point the daemon at it:</p>
-     <pre>${escapeHtml(secret)}</pre>
-     <pre>[relay]\nsecret_file = "/path/to/relay-secret"</pre>`,
+const DONE: Record<string, Flash> = {
+  endpoint: { tone: "ok", text: "The endpoint was saved. The secret did not change." },
+  retry: { tone: "ok", text: "The waiting deliveries are being sent now." },
+  "retry-none": { tone: "ok", text: "No delivery was waiting for a retry." },
+  unregistered: {
+    tone: "ok",
+    text: "The installation was unregistered. The relay no longer forwards its runs.",
+  },
+}
+
+async function accountView(
+  env: Env,
+  session: Session,
+  flashFor: { installation: number | null; flash: Flash } | null,
+): Promise<Response> {
+  const entries: AccountEntry[] = await Promise.all(
+    session.installations.map(async (i) => ({
+      installation: i,
+      overview: await installation(env, i.id).overview(),
+      flash: flashFor && flashFor.installation === i.id ? flashFor.flash : null,
+    })),
   )
+  const pageFlash = flashFor && flashFor.installation === null ? flashFor.flash : null
+  return htmlResponse(accountPage(session.login, entries, pageFlash))
+}
+
+function endpointOf(value: string): string | null {
+  try {
+    const url = new URL(value)
+    return url.protocol === "https:" && value.length <= 500 ? url.toString() : null
+  } catch {
+    return null
+  }
+}
+
+async function accountAction(request: Request, env: Env, action: string): Promise<Response> {
+  if (!sameOrigin(request, env.PUBLIC_URL))
+    return new Response("cross-site request", { status: 403 })
+  const session = await readCookieSession(request, env.SESSION_SECRET, Date.now())
+  if (!session) {
+    return htmlResponse(
+      errorPage(
+        null,
+        "Your session expired",
+        "Sign-ins last 8 hours. Sign in again to continue.",
+        html`<a class="btn dark" href="/signin">${icon("github")}Sign in with GitHub</a>`,
+      ),
+      401,
+    )
+  }
+  const form = await request.formData()
+  const field = (name: string) => {
+    const value = form.get(name)
+    return typeof value === "string" ? value.trim() : ""
+  }
+  const chosen: SessionInstallation | undefined = session.installations.find(
+    (i) => String(i.id) === field("installation"),
+  )
+  if (!chosen) {
+    return htmlResponse(
+      errorPage(
+        session.login,
+        "That installation is not yours",
+        "You can manage only the installations your GitHub account can see. If you just installed the App, sign in again.",
+        html`<a class="btn" href="/account">Back to my account</a>`,
+      ),
+      403,
+    )
+  }
+  const stub = installation(env, chosen.id)
+  switch (action) {
+    case "register":
+    case "endpoint": {
+      const endpoint = endpointOf(field("endpoint"))
+      if (!endpoint) {
+        return htmlResponse(
+          errorPage(
+            session.login,
+            "The endpoint must use https",
+            "Enter the full https URL of your daemon, ending in /relay.",
+            html`<a class="btn" href="/account">Back to my account</a>`,
+          ),
+          400,
+        )
+      }
+      if (action === "endpoint" && (await stub.setEndpoint(endpoint))) {
+        return redirect(`/account?i=${chosen.id}&done=endpoint`)
+      }
+      const secret = await stub.register(endpoint, chosen.account)
+      return htmlResponse(
+        secretPage(session.login, chosen.account.login, endpoint, secret, chosen.id, false),
+        200,
+        {
+          "Cache-Control": "no-store",
+        },
+      )
+    }
+    case "rotate": {
+      const secret = await stub.rotate()
+      const overview = await stub.overview()
+      if (!secret || !overview.registration) return redirect("/account")
+      return htmlResponse(
+        secretPage(
+          session.login,
+          chosen.account.login,
+          overview.registration.endpoint,
+          secret,
+          chosen.id,
+          true,
+        ),
+        200,
+        { "Cache-Control": "no-store" },
+      )
+    }
+    case "test":
+      return accountView(env, session, {
+        installation: chosen.id,
+        flash: pingMessage(await stub.ping()),
+      })
+    case "retry":
+      return redirect(
+        `/account?i=${chosen.id}&done=${(await stub.retryNow()) > 0 ? "retry" : "retry-none"}`,
+      )
+    case "unregister":
+      await stub.unregister()
+      return redirect(`/account?i=${chosen.id}&done=unregistered`)
+    default:
+      return new Response("not found", { status: 404 })
+  }
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url)
-    if (request.method === "POST" && url.pathname === "/github") return githubWebhook(request, env)
-    if (request.method === "POST" && url.pathname === "/sponsors")
-      return sponsorsWebhook(request, env)
-    if (request.method === "GET" && url.pathname === "/callback") return callback(request, env)
-    if (request.method === "GET" && url.pathname === "/setup")
-      return Response.redirect(authorizeUrl(env), 302)
-    if (request.method === "POST" && url.pathname === "/register") return register(request, env)
-    if (request.method === "GET" && url.pathname === "/") {
-      return page(
-        "gh-lookout relay",
-        `<p>Receives GitHub Actions <code>workflow_run</code> webhooks and forwards them to your
-         <a href="https://github.com/conao3/gh-lookout">gh-lookout</a> daemon.</p>
-         <p><a href="/setup">Register a daemon</a></p>`,
+    const path = url.pathname
+    if (request.method === "POST") {
+      if (path === "/github") return githubWebhook(request, env)
+      if (path === "/sponsors") return sponsorsWebhook(request, env)
+      if (path === "/signout") {
+        if (!sameOrigin(request, env.PUBLIC_URL))
+          return new Response("cross-site request", { status: 403 })
+        return redirect("/", [clearCookie])
+      }
+      if (path.startsWith("/account/"))
+        return accountAction(request, env, path.slice("/account/".length))
+      return new Response("not found", { status: 404 })
+    }
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return new Response("method not allowed", { status: 405 })
+    }
+    if (path === "/style.css") return asset(STYLE, "text/css")
+    if (path === "/app.js") return asset(SCRIPT, "text/javascript")
+    if (path === "/setup" || path === "/signin") return signIn(env)
+    if (path === "/callback") return callback(request, env)
+    const session = await readCookieSession(request, env.SESSION_SECRET, Date.now())
+    if (path === "/") {
+      return htmlResponse(
+        homePage({
+          free: Number(env.FREE_COMPLETED_PER_MONTH),
+          delayMinutes: Math.round(Number(env.DELAY_SECONDS) / 60),
+          login: session?.login ?? null,
+        }),
       )
     }
-    return new Response("not found", { status: 404 })
+    if (path === "/account") {
+      if (!session) return signIn(env)
+      const id = Number(url.searchParams.get("i"))
+      const done = DONE[url.searchParams.get("done") ?? ""]
+      return accountView(
+        env,
+        session,
+        done ? { installation: Number.isFinite(id) && id > 0 ? id : null, flash: done } : null,
+      )
+    }
+    return htmlResponse(
+      errorPage(
+        session?.login ?? null,
+        "Page not found",
+        "There is nothing at this address.",
+        html`<a class="btn" href="/">Go to the top page</a>
+          <a class="btn primary" href="${INSTALL_URL}">${icon("github")}Install the GitHub App</a>`,
+      ),
+      404,
+    )
   },
 } satisfies ExportedHandler<Env>

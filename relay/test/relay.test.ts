@@ -1,9 +1,16 @@
 import { describe, expect, test } from "vite-plus/test"
 import * as z from "zod"
-import { InstallationCore, SponsorsCore, type Store } from "../src/core.ts"
+import {
+  InstallationCore,
+  RECORD_LIMIT,
+  type SendResult,
+  SponsorsCore,
+  type Store,
+} from "../src/core.ts"
 import {
   monthOf,
   parseWorkflowRun,
+  pingMessage,
   plan,
   queueKey,
   retryAfter,
@@ -12,6 +19,10 @@ import {
   type RunRecord,
 } from "../src/lib.ts"
 import { appJwt, readSession, signSession } from "../src/github.ts"
+import { escapeHtml, html } from "../src/html.ts"
+import { clearCookie, readCookieSession, sameOrigin, sessionCookie } from "../src/session.ts"
+import { accountPage, resetsAt, secretPage, utcTime } from "../src/views/account.ts"
+import { homePage } from "../src/views/home.ts"
 
 class MemoryStore implements Store {
   data = new Map<string, unknown>()
@@ -205,9 +216,9 @@ describe("installation", () => {
       store,
       settings,
       async () => false,
-      async (url, body, signature) => {
-        posts.push({ url, body, signature })
-        return true
+      async (url, body, headers) => {
+        posts.push({ url, body, signature: headers["X-Lookout-Signature-256"] ?? "" })
+        return { status: 202, body: "" }
       },
     )
     expect(await core.accept("d0", run("completed"), account, 0)).toBe(false)
@@ -235,7 +246,7 @@ describe("installation", () => {
       async () => true,
       async (_u, body) => {
         posts.push(JSON.parse(body).delivery)
-        return true
+        return { status: 202, body: "" }
       },
     )
     await core.register("https://daemon.test/relay", account)
@@ -251,7 +262,8 @@ describe("installation", () => {
       store,
       settings,
       async () => false,
-      async () => up,
+      async (): Promise<SendResult> =>
+        up ? { status: 202, body: "" } : { error: "could not connect" },
     )
     await core.register("https://daemon.test/relay", account)
     await core.accept("d1", run("completed"), account, 0)
@@ -275,5 +287,263 @@ describe("sponsors", () => {
     expect(calls).toBe(1)
     await core.record(account, false)
     expect(await core.isSponsor(account, 2000)).toBe(false)
+  })
+})
+
+describe("records and account operations", () => {
+  const settings = { free: 1, delaySeconds: 600, maintainer: "conao3" }
+  const ok = async (): Promise<SendResult> => ({ status: 202, body: "" })
+
+  test("each run leaves a record that drain updates", async () => {
+    let up = false
+    const store = new MemoryStore()
+    const core = new InstallationCore(
+      store,
+      settings,
+      async () => false,
+      async () => (up ? { status: 202, body: "" } : { status: 503, body: "" }),
+    )
+    await core.register("https://daemon.test/relay", account, 0)
+    await core.accept("d1", run("completed", 1), account, 1000)
+    let overview = await core.overview(1000)
+    expect(overview.records.map((r) => [r.delivery, r.result])).toEqual([["d1", "queued"]])
+    await core.drain(1000)
+    overview = await core.overview(1000)
+    expect(overview.records[0]).toMatchObject({ result: "retrying", attempts: 1, httpStatus: 503 })
+    expect(overview.queue.size).toBe(1)
+    up = true
+    expect(await core.retryNow(2000)).toBe(1)
+    await core.drain(2000)
+    overview = await core.overview(2000)
+    expect(overview.records[0]).toMatchObject({ result: "delivered", attempts: 2, httpStatus: 202 })
+    expect(overview.queue.size).toBe(0)
+  })
+
+  test("retry now leaves deliveries delayed by the quota alone", async () => {
+    const store = new MemoryStore()
+    const core = new InstallationCore(store, settings, async () => false, ok)
+    await core.register("https://daemon.test/relay", account, 0)
+    await core.accept("d1", run("completed", 1), account, 1000)
+    await core.accept("d2", run("completed", 2), account, 1000)
+    await core.drain(1000)
+    expect(await core.retryNow(1000)).toBe(0)
+    const overview = await core.overview(1000)
+    expect(overview.delayed).toBe(true)
+    expect(overview.records.map((r) => [r.delivery, r.result, r.delayed])).toEqual([
+      ["d2", "queued", true],
+      ["d1", "delivered", false],
+    ])
+  })
+
+  test("deliveries older than three days are dropped", async () => {
+    const store = new MemoryStore()
+    const core = new InstallationCore(
+      store,
+      settings,
+      async () => false,
+      async () => ({
+        error: "could not connect",
+      }),
+    )
+    await core.register("https://daemon.test/relay", account, 0)
+    await core.accept("d1", run("completed", 1), account, 0)
+    await core.drain(3 * 24 * 3600 * 1000 + 1)
+    expect((await core.overview(0)).records[0]).toMatchObject({
+      result: "dropped",
+      httpStatus: null,
+    })
+  })
+
+  test("only the newest records are kept", async () => {
+    const store = new MemoryStore()
+    const core = new InstallationCore(store, { ...settings, free: 1000 }, async () => false, ok)
+    await core.register("https://daemon.test/relay", account, 0)
+    for (let i = 0; i < RECORD_LIMIT + 5; i++)
+      await core.accept(`d${i}`, run("queued", i), account, i)
+    const records = (await core.overview(0)).records
+    expect(records).toHaveLength(RECORD_LIMIT)
+    expect(records[0]?.delivery).toBe(`d${RECORD_LIMIT + 4}`)
+  })
+
+  test("the endpoint changes without a new secret, and rotate replaces the secret", async () => {
+    const signatures: string[] = []
+    const store = new MemoryStore()
+    const core = new InstallationCore(
+      store,
+      settings,
+      async () => false,
+      async (url, body, headers) => {
+        signatures.push(`${url} ${headers["X-Lookout-Signature-256"]} ${body}`)
+        return { status: 202, body: "" }
+      },
+    )
+    expect(await core.setEndpoint("https://x.test/relay")).toBe(false)
+    expect(await core.rotate()).toBeNull()
+    const first = await core.register("https://a.test/relay", account, 0)
+    expect(await core.setEndpoint("https://b.test/relay")).toBe(true)
+    await core.accept("d1", run("queued", 1), account, 0)
+    await core.drain(0)
+    const second = await core.rotate()
+    expect(second).not.toBe(first)
+    await core.accept("d2", run("queued", 2), account, 0)
+    await core.drain(0)
+    const [one, two] = signatures.map((s) => s.split(" "))
+    expect(one?.[0]).toBe("https://b.test/relay")
+    expect(await verify(first, one?.slice(2).join(" ") ?? "", one?.[1] ?? null)).toBe(true)
+    expect(await verify(second ?? "", two?.slice(2).join(" ") ?? "", two?.[1] ?? null)).toBe(true)
+    await core.unregister()
+    const overview = await core.overview(0)
+    expect(overview.registration).toBeNull()
+    expect(overview.records).toEqual([])
+  })
+
+  test("a ping is signed, marked, and reports the daemon's answer", async () => {
+    const answers: SendResult[] = [
+      { status: 200, body: '{"version":"0.1.3"}' },
+      { status: 401, body: "" },
+      { error: "could not connect" },
+    ]
+    let seen: Record<string, string> = {}
+    let secret = ""
+    const core = new InstallationCore(
+      new MemoryStore(),
+      settings,
+      async () => false,
+      async (_u, body, headers) => {
+        seen = headers
+        expect(await verify(secret, body, headers["X-Lookout-Signature-256"] ?? null)).toBe(true)
+        return answers.shift() ?? { status: 500, body: "" }
+      },
+    )
+    expect(await core.ping()).toEqual({ ok: false, status: null, reason: "nothing is registered" })
+    secret = await core.register("https://daemon.test/relay", account, 0)
+    expect(await core.ping()).toEqual({ ok: true, version: "0.1.3" })
+    expect(seen["X-Lookout-Event"]).toBe("ping")
+    expect(await core.ping()).toEqual({ ok: false, status: 401, reason: "HTTP 401" })
+    expect(await core.ping()).toEqual({ ok: false, status: null, reason: "could not connect" })
+  })
+
+  test("ping results read as next steps", () => {
+    expect(pingMessage({ ok: true, version: "0.1.3" })).toEqual({
+      tone: "ok",
+      text: "Your daemon answered (gh-lookout 0.1.3).",
+    })
+    expect(pingMessage({ ok: false, status: 401, reason: "HTTP 401" }).text).toContain(
+      "different secret",
+    )
+    expect(pingMessage({ ok: false, status: 404, reason: "HTTP 404" }).text).toContain(
+      "no relay secret",
+    )
+    expect(pingMessage({ ok: false, status: 400, reason: "HTTP 400" }).text).toContain(
+      "older than 0.1.3",
+    )
+    expect(pingMessage({ ok: false, status: null, reason: "could not connect" }).text).toBe(
+      "Could not reach your daemon: could not connect.",
+    )
+  })
+})
+
+describe("sessions", () => {
+  const session = {
+    login: "octo",
+    userId: 7,
+    installations: [{ id: 3, account, allRepositories: true }],
+    exp: 10_000,
+  }
+  const withCookie = (value: string) =>
+    new Request("https://lookout.test/account", { headers: { Cookie: `other=1; ${value}` } })
+
+  test("a signed cookie round-trips until it expires", async () => {
+    const set = await sessionCookie("s", session)
+    expect(set).toContain("HttpOnly; Secure; SameSite=Lax")
+    const value = set.split(";")[0] ?? ""
+    expect(await readCookieSession(withCookie(value), "s", 9_999)).toEqual(session)
+    expect(await readCookieSession(withCookie(value), "s", 10_000)).toBeNull()
+    expect(await readCookieSession(withCookie(value), "t", 0)).toBeNull()
+    expect(clearCookie).toContain("Max-Age=0")
+  })
+
+  test("only same-origin posts are accepted", () => {
+    const post = (origin: string | null) =>
+      new Request("https://lookout.test/account/test", {
+        method: "POST",
+        headers: origin ? { Origin: origin } : {},
+      })
+    expect(sameOrigin(post("https://lookout.test"), "https://lookout.test")).toBe(true)
+    expect(sameOrigin(post("https://evil.test"), "https://lookout.test")).toBe(false)
+    expect(sameOrigin(post(null), "https://lookout.test")).toBe(false)
+  })
+})
+
+describe("pages", () => {
+  test("values are escaped and markup is kept", () => {
+    expect(html`<b>${"<x>"}</b>${html`<i>ok</i>`}`.value).toBe("<b>&lt;x&gt;</b><i>ok</i>")
+    expect(escapeHtml(`"'&`)).toBe("&quot;&#39;&amp;")
+  })
+
+  test("times are UTC", () => {
+    expect(utcTime(Date.UTC(2026, 10, 28, 5, 25, 52))).toBe("Nov 28 05:25:52")
+    expect(resetsAt("2026-11")).toBe("Dec 1, 00:00 UTC")
+    expect(resetsAt("2026-12")).toBe("Jan 1, 00:00 UTC")
+  })
+
+  test("the top page shows the quota and the install link", () => {
+    const page = homePage({ free: 3000, delayMinutes: 10, login: null }).value
+    expect(page).toContain("Free for 3,000 completed runs a month")
+    expect(page).toContain("https://github.com/apps/gh-lookout/installations/new")
+    expect(page).toContain('id="pricing"')
+    expect(page).not.toContain("style=")
+  })
+
+  test("the account page lists records and escapes the endpoint", () => {
+    const page = accountPage(
+      "octo",
+      [
+        {
+          installation: { id: 3, account, allRepositories: false },
+          overview: {
+            registration: { endpoint: 'https://a.test/relay?"x', registeredAt: 0 },
+            month: "2026-11",
+            count: 3214,
+            free: 3000,
+            delaySeconds: 600,
+            sponsor: false,
+            delayed: true,
+            queue: { size: 1, nextAt: Date.UTC(2026, 10, 28, 6, 4) },
+            records: [
+              {
+                delivery: "d1",
+                receivedAt: Date.UTC(2026, 10, 28, 5, 58, 20),
+                repo: "octo/repo",
+                sha: "f5c4255aaaa",
+                workflow: "CI",
+                status: "completed",
+                delayed: true,
+                attempts: 2,
+                result: "retrying",
+                dueAt: Date.UTC(2026, 10, 28, 6, 4),
+                httpStatus: 503,
+              },
+            ],
+          },
+          flash: null,
+        },
+      ],
+      null,
+    ).value.replace(/\s+/g, " ")
+    expect(page).toContain("https://a.test/relay?&quot;x")
+    expect(page).toContain("Deliveries are 10 minutes late until Dec 1.")
+    expect(page).toContain("Your daemon did not answer.")
+    expect(page).toContain("retrying · 2 tries")
+    expect(page).toContain("3,214")
+    expect(page).toContain("f5c4255")
+    expect(page).not.toContain("style=")
+  })
+
+  test("the secret page offers a copy button and a test delivery", () => {
+    const page = secretPage("octo", "octo", "https://a.test/relay", "abc", 3, false).value
+    expect(page).toContain('data-copy="secret"')
+    expect(page).toContain('action="/account/test"')
+    expect(page).toContain("Deliveries for octo now go to https://a.test/relay.")
   })
 })

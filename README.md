@@ -16,6 +16,7 @@
 <p align="center">
   <a href="#install">Install</a> |
   <a href="#set-up">Set up</a> |
+  <a href="#hosted-relay">Hosted relay</a> |
   <a href="#configuration">Configuration</a> |
   <a href="#usage">Usage</a> |
   <a href="#development">Development</a> |
@@ -52,6 +53,23 @@ nix run github:conao3/gh-lookout -- --help
 2. Install the App on the accounts and organizations whose repositories you want to watch.
 3. Write `~/.config/gh-lookout/config.toml` (see below) and run `gh lookout serve`.
 4. Make the daemon reachable from GitHub. With Tailscale Funnel: `tailscale funnel --https=10000 --bg http://127.0.0.1:8765`.
+
+## Hosted relay
+
+Instead of creating your own GitHub App, you can use the relay at <https://lookout.conao3.com>. GitHub sends the webhooks to the relay, and the relay forwards each workflow run to your daemon with a signed `POST /relay`.
+
+1. Install the [gh-lookout GitHub App](https://github.com/apps/gh-lookout/installations/new) on the repositories to watch.
+2. Run `gh lookout serve` and make it reachable over HTTPS (for example `tailscale funnel --https=10000 --bg http://127.0.0.1:8765`).
+3. Sign in at <https://lookout.conao3.com/account>, register `https://<host>/relay`, and save the secret the page shows once:
+
+   ```toml
+   [relay]
+   secret_file = "/home/you/.config/gh-lookout/relay-secret"
+   ```
+
+4. Restart the daemon and press "Send a test delivery". The page shows the version your daemon answers with.
+
+The account page shows this month's count, whether deliveries are delayed, the last 50 deliveries and whether your daemon answered. Each installation gets 3,000 completed runs a month without delay; after that, deliveries arrive 10 minutes late until the month ends. [Sponsors](https://github.com/sponsors/conao3) are never delayed.
 
 ## Configuration
 

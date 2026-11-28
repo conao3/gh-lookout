@@ -167,3 +167,29 @@ export function noticeText(maintainer: string, free: number, delaySeconds: numbe
     `Sponsor https://github.com/sponsors/${maintainer} to remove the delay.`
   )
 }
+
+/** What the daemon answered to a test delivery. */
+export type PingResult =
+  | { ok: true; version: string }
+  | { ok: false; status: number | null; reason: string }
+
+/** The sentence the account page shows for a test delivery's result. */
+export function pingMessage(result: PingResult): { tone: "ok" | "bad"; text: string } {
+  if (result.ok) return { tone: "ok", text: `Your daemon answered (gh-lookout ${result.version}).` }
+  switch (result.status) {
+    case 401:
+      return {
+        tone: "bad",
+        text: "Your daemon has a different secret. Save the secret again and restart it.",
+      }
+    case 404:
+      return {
+        tone: "bad",
+        text: "Your daemon has no relay secret. Add [relay] secret_file and restart it.",
+      }
+    case 400:
+      return { tone: "bad", text: "Your daemon is older than 0.1.3. Update gh-lookout." }
+    default:
+      return { tone: "bad", text: `Could not reach your daemon: ${result.reason}.` }
+  }
+}
