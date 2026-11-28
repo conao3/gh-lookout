@@ -111,8 +111,14 @@ fn default_listen() -> SocketAddr {
 }
 
 fn runtime_dir() -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
+        .or_else(|| {
+            let uid = std::fs::metadata("/proc/self").ok()?.uid();
+            let dir = PathBuf::from(format!("/run/user/{uid}"));
+            dir.is_dir().then_some(dir)
+        })
         .unwrap_or_else(std::env::temp_dir)
 }
 
