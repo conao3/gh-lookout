@@ -120,6 +120,13 @@ async fn relay_webhook(
         }
         *slot = Some(notice);
     }
+    tracing::info!(
+        delivery = %delivery.delivery,
+        repo = %delivery.run.repo,
+        status = %delivery.run.status,
+        delayed = delivery.delayed,
+        "received a run from the relay"
+    );
     let engine = Arc::clone(&state.engine);
     tokio::spawn(async move {
         if let Err(err) = engine.ingest(delivery.run).await {
