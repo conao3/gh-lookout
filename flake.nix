@@ -24,6 +24,46 @@
         { pkgs, system, ... }:
         let
           leanfran = inputs.leanfran.packages.${system}.rust-compiler;
+          nodejs = pkgs.nodejs_26;
+          pnpm = pkgs.pnpm.override { nodejs-slim = pkgs.nodejs-slim_26; };
+          vp = pkgs.writeShellApplication {
+            name = "vp";
+            runtimeInputs = [
+              nodejs
+              pnpm
+            ];
+            text = ''
+              workspace_root="$PWD"
+              while [[ "$workspace_root" != / && ! -f "$workspace_root/pnpm-workspace.yaml" ]]; do
+                workspace_root="$(dirname "$workspace_root")"
+              done
+              if [[ ! -f "$workspace_root/pnpm-workspace.yaml" ]]; then
+                printf '%s\n' "vp must run inside relay/" >&2
+                exit 1
+              fi
+              if [[ "''${1:-}" == install ]]; then
+                shift
+                exec pnpm install "$@"
+              fi
+              vp_cli="$workspace_root/node_modules/vite-plus/bin/vp"
+              if [[ ! -f "$vp_cli" ]]; then
+                printf '%s\n' "The local Vite+ CLI is missing; run 'vp install' first" >&2
+                exit 1
+              fi
+              export PATH="${nodejs}/bin:$workspace_root/node_modules/.bin:$PATH"
+            ''
+            + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+              tsrs_static="$workspace_root/node_modules/.pnpm/node_modules/@tsrs/linux-${
+                if pkgs.stdenv.hostPlatform.isAarch64 then "arm64" else "x64"
+              }-musl/tsrs"
+              if [[ -z "''${TSRS_BINARY:-}" && -x "$tsrs_static" ]]; then
+                export TSRS_BINARY="$tsrs_static"
+              fi
+            ''
+            + ''
+              exec ${nodejs}/bin/node "$vp_cli" "$@"
+            '';
+          };
         in
         {
           treefmt = {
@@ -40,6 +80,9 @@
               pkgs.rust-analyzer
               pkgs.lean4
               pkgs.gnumake
+              nodejs
+              pnpm
+              vp
               leanfran
             ];
             LEANFRAN_CLI = "${leanfran}/bin/leanfran";

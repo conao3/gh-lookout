@@ -7,6 +7,7 @@ check:
 	git diff --exit-code -- .leanfran lean
 	test -z "$$(git ls-files --others --exclude-standard -- .leanfran lean)"
 	cargo test
+	cd relay && vp install --frozen-lockfile && vp run check
 
 .PHONY: format
 format:

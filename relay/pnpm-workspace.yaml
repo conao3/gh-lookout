@@ -1,0 +1,17 @@
+runtimeOnFail: ignore
+pmOnFail: ignore
+overrides:
+  vite: npm:@voidzero-dev/vite-plus-core@latest
+allowBuilds:
+  esbuild: true
+  workerd: true
+minimumReleaseAgeExclude:
+  - "@cloudflare/workers-types@5.20261128.1"
+supportedArchitectures:
+  os:
+    - current
+  cpu:
+    - current
+  libc:
+    - current
+    - musl

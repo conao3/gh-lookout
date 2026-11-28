@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "gh-lookout-relay",
+  "account_id": "31d70a83a3750c0fd66140fe200f2f29",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-13",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "lookout.conao3.com", "custom_domain": true }],
+  "vars": {
+    "FREE_COMPLETED_PER_MONTH": "3000",
+    "DELAY_SECONDS": "600",
+    "MAINTAINER": "conao3",
+    "PUBLIC_URL": "https://lookout.conao3.com",
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "INSTALLATIONS", "class_name": "Installation" },
+      { "name": "SPONSORS", "class_name": "Sponsors" },
+    ],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Installation", "Sponsors"] }],
+}

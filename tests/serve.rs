@@ -354,3 +354,54 @@ async fn a_client_on_another_host_waits_over_http() {
         .unwrap();
     assert!(String::from_utf8_lossy(&output.stdout).contains(REPO));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relayed_runs_are_taken_in_with_the_relay_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    std::fs::write(dir.path().join("relay-secret"), "relay-secret").unwrap();
+    write_config_with(dir.path(), port, "http://127.0.0.1:9", "");
+    let config = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        format!(
+            "{config}\n[relay]\nsecret_file = \"{}\"\n",
+            dir.path().join("relay-secret").display()
+        ),
+    )
+    .unwrap();
+    let daemon = start(dir.path(), port);
+    let body = serde_json::json!({
+        "delivery": "r1",
+        "run": {
+            "repo": REPO, "run_id": 5, "run_attempt": 1, "head_sha": SHA, "head_branch": "master",
+            "workflow": "CI", "event": "push", "status": "completed", "conclusion": "success",
+            "html_url": "https://github.com/conao3/example/actions/runs/5", "updated_at": 1795811094
+        },
+        "delayed": true,
+        "notice": "gh-lookout relay: notifications are delayed"
+    })
+    .to_string();
+    let post = |signature: String| {
+        let body = body.clone();
+        async move {
+            reqwest::Client::new()
+                .post(format!("http://127.0.0.1:{port}/relay"))
+                .header("X-Lookout-Signature-256", signature)
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+    assert_eq!(post(signature::sign(b"wrong", body.as_bytes())).await, 401);
+    assert_eq!(
+        post(signature::sign(b"relay-secret", body.as_bytes())).await,
+        202
+    );
+    let (code, out) = cli(&daemon, &["wait", REPO, SHA, "--timeout", "10"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("notifications are delayed"), "{out}");
+}
