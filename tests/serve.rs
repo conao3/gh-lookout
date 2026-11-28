@@ -419,4 +419,32 @@ async fn relayed_runs_are_taken_in_with_the_relay_secret() {
     let (code, out) = cli(&daemon, &["wait", REPO, SHA, "--timeout", "10"]);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("notifications are delayed"), "{out}");
+
+    let ping = r#"{"delivery":"ping-1"}"#;
+    let answer = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/relay"))
+        .header("X-Lookout-Event", "ping")
+        .header(
+            "X-Lookout-Signature-256",
+            signature::sign(b"relay-secret", ping.as_bytes()),
+        )
+        .body(ping)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status().as_u16(), 200);
+    let answer: serde_json::Value = answer.json().await.unwrap();
+    assert_eq!(answer["version"], env!("CARGO_PKG_VERSION"));
+    let unsigned = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/relay"))
+        .header("X-Lookout-Event", "ping")
+        .header(
+            "X-Lookout-Signature-256",
+            signature::sign(b"wrong", ping.as_bytes()),
+        )
+        .body(ping)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unsigned.status().as_u16(), 401);
 }

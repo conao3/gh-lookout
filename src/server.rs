@@ -7,6 +7,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -91,21 +92,38 @@ async fn github_webhook(
     }
 }
 
+/// The answer to the relay's test delivery (`X-Lookout-Event: ping`).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PingAnswer {
+    pub version: String,
+}
+
 async fn relay_webhook(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
-) -> StatusCode {
+) -> HttpResponse {
     let Some(secret) = state.secrets.relay.as_deref() else {
-        return StatusCode::NOT_FOUND;
+        return StatusCode::NOT_FOUND.into_response();
     };
     let Some(sig) = header(&headers, "x-lookout-signature-256") else {
-        return StatusCode::UNAUTHORIZED;
+        return StatusCode::UNAUTHORIZED.into_response();
     };
     if !signature::verify(secret, &body, sig) {
-        return StatusCode::UNAUTHORIZED;
+        return StatusCode::UNAUTHORIZED.into_response();
     }
-    let Ok(delivery) = serde_json::from_slice::<RelayDelivery>(&body) else {
+    if header(&headers, "x-lookout-event") == Some("ping") {
+        tracing::info!("answered a test delivery from the relay");
+        return axum::Json(PingAnswer {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        })
+        .into_response();
+    }
+    relay_run(state, &body).into_response()
+}
+
+fn relay_run(state: AppState, body: &[u8]) -> StatusCode {
+    let Ok(delivery) = serde_json::from_slice::<RelayDelivery>(body) else {
         return StatusCode::BAD_REQUEST;
     };
     match state.engine.store.first_delivery(&delivery.delivery, now()) {
