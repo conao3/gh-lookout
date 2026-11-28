@@ -2,7 +2,8 @@
 
 ## Commands
 
-- Check everything: `nix develop --command make check` (rustfmt and nixfmt check, clippy, Lean build of the generated model, theorem audit, generated files committed, cargo test).
+- Check everything: `nix develop --command make check` (rustfmt and nixfmt check, clippy, Lean build of the generated model, generated files committed, cargo test).
+- Audit the theorems: `nix develop --command make audit`, on the developer's machine after a change to `src/model.rs`.
 - Format: `nix develop --command make format`.
 - Build the package: `nix build`.
 - Release: `gh workflow run release.yml --ref master -f version_bump=patch` (GitHub Release with the binaries `gh extension install` uses).
@@ -27,4 +28,4 @@ Lean owns the decisions; Rust owns I/O.
 | `passedConclusion` | the passing conclusions are `success`, `skipped` and `neutral` | `passedConclusion_iff` |
 | `condMatches` | a hook matches exactly when every condition holds | `condMatches_iff` |
 
-`audit/Audit/Model.lean` runs `#assay` on the four functions; `make check` fails on a hole. `globMatch` is covered through `condMatches_iff` and has `globMatch_star` and `globMatch_exact`.
+`audit/Audit/Model.lean` runs `#assay` on the four functions; `make audit` fails on a hole. `globMatch` is covered through `condMatches_iff` and has `globMatch_star` and `globMatch_exact`.

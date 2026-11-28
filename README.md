@@ -133,10 +133,11 @@ gh lookout status conao3/gh-lookout
 
 ## Development
 
-`src/model.rs` holds the decisions (which attempts of a run count, when a commit's CI is finished, whether a hook matches) as Lean code with proofs, and [leanfran](https://github.com/conao3/lean-leanfran) turns that code into Rust. `audit/` checks with [leanassay](https://github.com/conao3/lean-leanassay) that the theorems reject broken versions of these functions.
+`src/model.rs` holds the decisions (which attempts of a run count, when a commit's CI is finished, whether a hook matches) as Lean code with proofs, and [leanfran](https://github.com/conao3/lean-leanfran) turns that code into Rust. `audit/` checks with [leanassay](https://github.com/conao3/lean-leanassay) that the theorems reject broken versions of these functions; run `make audit` after changing them.
 
 ```sh
 nix develop --command make check
+nix develop --command make audit
 ```
 
 ## Release
