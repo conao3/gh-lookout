@@ -1,4 +1,4 @@
-import type { DeliveryRecord, Overview } from "../core.ts"
+import type { DeliveryRecord, Overview, Usage } from "../core.ts"
 import { type Html, INSTALL_URL, html, icon, layout } from "../html.ts"
 import type { SessionInstallation } from "../session.ts"
 
@@ -129,69 +129,142 @@ function registerForm(installation: SessionInstallation): Html {
   </section>`
 }
 
-function daemonCard(installation: SessionInstallation, o: Overview): Html {
+function daemonRow(installation: SessionInstallation, o: Overview): Html {
   const failing = o.records.find((r) => r.result === "retrying")
   const last = o.records.find((r) => r.result === "delivered")
   if (failing) {
-    return html`<div class="stat">
-      <div class="k">Daemon</div>
-      <div class="v"><span class="dot bad"></span>Not answering</div>
-      <p class="sub">
-        ${o.queue.size} ${o.queue.size === 1 ? "delivery is" : "deliveries are"}
-        waiting${o.queue.nextAt ? `; next try at ${utcTime(o.queue.nextAt).slice(-8, -3)} UTC` : ""}.
-        Deliveries older than 3 days are dropped.
-      </p>
-      <form class="inline" method="post" action="/account/retry">
-        ${hidden(installation)}<button class="btn" type="submit">Retry now</button>
-      </form>
+    return html`<div class="rowi">
+      <div>
+        <b><span class="dot bad"></span>Not answering</b>
+        <p>
+          ${o.queue.size} ${o.queue.size === 1 ? "delivery is" : "deliveries are"}
+          waiting${o.queue.nextAt ? `; next try at ${utcTime(o.queue.nextAt).slice(-8, -3)} UTC` : ""}.
+          Deliveries older than 3 days are dropped.
+        </p>
+      </div>
+      <div class="ctrl">
+        <form class="inline" method="post" action="/account/retry">
+          ${hidden(installation)}<button class="btn" type="submit">Retry now</button>
+        </form>
+      </div>
     </div>`
   }
-  return html`<div class="stat">
-    <div class="k">Daemon</div>
-    ${
-      last
-        ? html`<div class="v"><span class="dot"></span>Delivering</div>
-            <p class="sub">
-              Last delivery at ${utcTime(last.receivedAt).slice(0, -3)} UTC, with no retries
-              waiting.
-            </p>`
-        : html`<div class="v"><span class="dot idle"></span>Waiting for a run</div>
-            <p class="sub">Nothing was delivered yet. Send a test delivery to check the setup.</p>`
-    }
-    <form class="inline" method="post" action="/account/test">
-      ${hidden(installation)}<button class="btn" type="submit">Send a test delivery</button>
-    </form>
+  return html`<div class="rowi">
+    <div>
+      ${
+        last
+          ? html`<b><span class="dot"></span>Delivering</b>
+              <p>
+                Last delivery at ${utcTime(last.receivedAt).slice(0, -3)} UTC, with no retries
+                waiting.
+              </p>`
+          : html`<b><span class="dot idle"></span>Waiting for a run</b>
+              <p>Nothing was delivered yet. Send a test delivery to check the setup.</p>`
+      }
+    </div>
+    <div class="ctrl">
+      <form class="inline" method="post" action="/account/test">
+        ${hidden(installation)}<button class="btn" type="submit">Send a test delivery</button>
+      </form>
+    </div>
   </div>`
 }
 
-function installationSection(entry: AccountEntry, index: number): Html {
+function installationSection(entry: AccountEntry, delayMinutes: number): Html {
   const { installation, overview: o, flash } = entry
   const scope = installation.allRepositories ? "All repositories" : "Selected repositories"
-  const title = html`${installation.account.login}`
-  const head = html`<div class="ph">
-    <div class="inst">
-      ${index === 0 ? html`<h1>${title}</h1>` : html`<h2 class="h1">${title}</h2>`}
-      ${o.registration ? html`<span class="label ok">Active</span>` : html`<span class="label gray">Not registered</span>`}
-      ${o.maintainer ? html`<span class="label sponsors">Maintainer</span>` : o.sponsor ? html`<span class="label sponsors">Sponsor</span>` : html`<span class="label gray">Free</span>`}
-      <span class="spacer"></span><span class="small muted">${scope}</span>
-    </div>
+  const head = html`<div class="subhead">
+    <h3>${installation.account.login}</h3>
+    ${o.registration ? html`<span class="label ok">Active</span>` : html`<span class="label gray">Not registered</span>`}
+    <span class="spacer"></span><span class="small muted">${scope}</span>
   </div>`
   if (!o.registration) {
-    return html`<section class="installation">
+    return html`<section class="sec">
       ${head}${flash ? flashBox(flash) : ""}${registerForm(installation)}
     </section>`
   }
-  const delayMinutes = Math.round(o.delaySeconds / 60)
-  const over = o.count > o.free
-  return html`<section class="installation">
+  return html`<section class="sec">
     ${head} ${flash ? flashBox(flash) : ""}
+    <div class="rows">
+      ${daemonRow(installation, o)}
+      <form class="rowi" method="post" action="/account/endpoint">
+        ${hidden(installation)}
+        <div>
+          <label class="b" for="endpoint-${installation.id}">Endpoint</label>
+          <p>
+            Where the relay sends signed <code>POST /relay</code> requests for
+            ${installation.account.login}.
+          </p>
+        </div>
+        <div class="ctrl">
+          <input
+            id="endpoint-${installation.id}"
+            class="mono"
+            type="url"
+            name="endpoint"
+            required
+            pattern="https://.*"
+            value="${o.registration.endpoint}"
+          /><button class="btn" type="submit">Save</button>
+        </div>
+      </form>
+    </div>
+    <div class="box records">
+      <div class="box-head">
+        Recent deliveries<span class="spacer"></span
+        ><span class="small muted">last ${o.records.length} of up to 50</span>
+      </div>
+      ${recordsTable(o.records, delayMinutes)}
+    </div>
+    <div class="unregister">
+      <form class="inline" method="post" action="/account/unregister">
+        ${hidden(installation)}<button class="btn danger" type="submit">
+          Unregister ${installation.account.login}
+        </button>
+      </form>
+      <span class="small muted"
+        >Stop forwarding and delete the queue and the records. Uninstalling the App does the
+        same.</span
+      >
+    </div>
+  </section>`
+}
+
+export function accountPage(
+  login: string,
+  usage: Usage,
+  entries: AccountEntry[],
+  flash: Flash | null,
+): Html {
+  if (entries.length === 0) {
+    return layout({ title: "Account | gh-lookout relay", login, body: noInstallation() })
+  }
+  const delayMinutes = Math.round(usage.delaySeconds / 60)
+  const over = usage.count > usage.free
+  const registered = entries.filter((e) => e.overview.registration).length
+  const planLabel = usage.maintainer
+    ? html`<span class="label sponsors">Maintainer</span>`
+    : usage.sponsor
+      ? html`<span class="label sponsors">Sponsor</span>`
+      : html`<span class="label gray">Free</span>`
+  const body = html`<div class="wrap">
+    <div class="ph">
+      <div class="inst">
+        <h1>${login}</h1>
+        ${planLabel} <span class="spacer"></span
+        ><span class="small muted"
+          >${registered} of ${entries.length} installations registered</span
+        >
+      </div>
+    </div>
+    ${flash ? flashBox(flash) : ""}
     ${
-      o.delayed
+      usage.delayed
         ? html`<div class="flash attention">
             ${icon("alert")}
             <div>
-              <b>Deliveries are ${delayMinutes} minutes late until ${weekEnds(o.week)}.</b>
-              This installation passed ${n(o.free)} completed runs this week.
+              <b>Deliveries are ${delayMinutes} minutes late until ${weekEnds(usage.week)}.</b>
+              Your installations passed ${n(usage.free)} completed runs this week.
               <a href="https://github.com/sponsors/conao3">Sponsor conao3</a> to remove the delay.
             </div>
           </div>`
@@ -199,112 +272,75 @@ function installationSection(entry: AccountEntry, index: number): Html {
     }
     <div class="stats">
       <div class="stat">
-        <div class="k">This week</div>
-        <div class="hero-num num">${n(o.count)}<small>of ${n(o.free)} completed runs</small></div>
+        <div class="k">This week, all your installations</div>
+        <div class="hero-num num">
+          ${n(usage.count)}<small>of ${n(usage.free)} completed runs</small>
+        </div>
         <progress
           class="meter${over ? " over" : ""}"
-          max="${o.free}"
-          value="${Math.min(o.count, o.free)}"
+          max="${usage.free}"
+          value="${Math.min(usage.count, usage.free)}"
         >
-          ${n(o.count)} of ${n(o.free)}
+          ${n(usage.count)} of ${n(usage.free)}
         </progress>
         <p class="sub">
-          Resets ${weekEnds(o.week)}, 00:00 UTC.
-          ${o.sponsor ? "Sponsors are never delayed." : `Over ${n(o.free)}, deliveries arrive ${delayMinutes} minutes late.`}
+          Resets ${weekEnds(usage.week)}, 00:00 UTC.
+          ${usage.sponsor ? "Never delayed." : `Over ${n(usage.free)}, deliveries arrive ${delayMinutes} minutes late.`}
         </p>
       </div>
-      ${daemonCard(installation, o)}
       <div class="stat">
         <div class="k">Plan</div>
         ${
-          o.maintainer
+          usage.maintainer
             ? html`<div class="v">Maintainer</div>
-                <p class="sub">Installations of the relay's maintainer are never delayed.</p>`
-            : o.sponsor
+                <p class="sub">The relay's maintainer is never delayed.</p>`
+            : usage.sponsor
               ? html`<div class="v">Sponsor</div>
-                  <p class="sub">
-                    ${installation.account.login} sponsors conao3. There is no delay.
-                  </p>`
+                  <p class="sub">${login} sponsors conao3. There is no delay.</p>`
               : html`<div class="v">Free</div>
-                  <p class="sub">${installation.account.login} is not a sponsor.</p>
+                  <p class="sub">${login} is not a sponsor.</p>
                   <a class="btn sponsor" href="https://github.com/sponsors/conao3"
                     >${icon("heart")}Sponsor from $4 a month</a
                   >`
         }
       </div>
+      <div class="stat">
+        <div class="k">Relay secret</div>
+        <div class="v">${usage.hasSecret ? "Set" : "Not set yet"}</div>
+        <p class="sub">
+          ${
+            usage.hasSecret
+              ? "Every installation you register signs its deliveries with this one secret."
+              : "Made when you register your first installation."
+          }
+        </p>
+      </div>
     </div>
-    <section class="sec">
-      <div class="subhead">
-        <h3>Recent deliveries</h3>
-        <span class="small muted">last ${o.records.length} of up to 50</span>
-      </div>
-      <div class="box">${recordsTable(o.records, delayMinutes)}</div>
-    </section>
-    <section class="sec">
-      <div class="subhead"><h3>Settings</h3></div>
-      <form class="rows" method="post" action="/account/endpoint">
-        ${hidden(installation)}
-        <div class="rowi">
-          <div>
-            <label class="b" for="endpoint-${installation.id}">Endpoint</label>
-            <p>
-              Where the relay sends signed <code>POST /relay</code> requests. The secret stays the
-              same.
-            </p>
-          </div>
-          <div class="ctrl">
-            <input
-              id="endpoint-${installation.id}"
-              class="mono"
-              type="url"
-              name="endpoint"
-              required
-              pattern="https://.*"
-              value="${o.registration.endpoint}"
-            /><button class="btn" type="submit">Save</button>
-          </div>
-        </div>
-      </form>
-    </section>
-    <section class="sec">
-      <div class="subhead danger"><h3>Danger zone</h3></div>
-      <div class="rows dz">
-        <div class="rowi">
-          <div>
-            <b>Rotate the secret</b>
-            <p>The old secret stops working at once. Save the new one on your daemon.</p>
-          </div>
-          <div class="ctrl">
-            <form class="inline" method="post" action="/account/rotate">
-              ${hidden(installation)}<button class="btn danger" type="submit">Rotate secret</button>
-            </form>
-          </div>
-        </div>
-        <div class="rowi">
-          <div>
-            <b>Unregister</b>
-            <p>
-              Stop forwarding and delete the queue and the records. Uninstalling the App does the
-              same.
-            </p>
-          </div>
-          <div class="ctrl">
-            <form class="inline" method="post" action="/account/unregister">
-              ${hidden(installation)}<button class="btn danger" type="submit">Unregister</button>
-            </form>
-          </div>
-        </div>
-      </div>
-    </section>
-  </section>`
-}
-
-export function accountPage(login: string, entries: AccountEntry[], flash: Flash | null): Html {
-  const body = entries.length
-    ? html`<div class="wrap">
-        ${flash ? html`<div class="top-flash">${flashBox(flash)}</div>` : ""}${entries.map(installationSection)}
-      </div>`
-    : noInstallation()
+    ${entries.map((e) => installationSection(e, delayMinutes))}
+    ${
+      usage.hasSecret
+        ? html`<section class="sec">
+            <div class="subhead danger"><h3>Danger zone</h3></div>
+            <div class="rows dz">
+              <div class="rowi">
+                <div>
+                  <b>Rotate the secret</b>
+                  <p>
+                    The old secret stops working at once for all your installations. Save the new
+                    one on your daemon.
+                  </p>
+                </div>
+                <div class="ctrl">
+                  <form class="inline" method="post" action="/account/rotate">
+                    <button class="btn danger" type="submit">Rotate secret</button>
+                  </form>
+                </div>
+              </div>
+            </div>
+          </section>`
+        : ""
+    }
+  </div>`
   return layout({ title: "Account | gh-lookout relay", login, body })
 }
 
@@ -327,23 +363,21 @@ function noInstallation(): Html {
 
 export function secretPage(
   login: string,
-  account: string,
-  endpoint: string,
   secret: string,
-  installation: number,
-  rotated: boolean,
+  registered: { installation: number; account: string; endpoint: string } | null,
 ): Html {
   const body = html`<div class="wrap">
     <div class="narrow">
       ${flashBox({
         tone: "ok",
-        text: rotated
-          ? `The secret for ${account} was replaced. The old one no longer works.`
-          : `Deliveries for ${account} now go to ${endpoint}.`,
+        text: registered
+          ? `Deliveries for ${registered.account} now go to ${registered.endpoint}.`
+          : "Your relay secret was replaced. The old one no longer works for any of your installations.",
       })}
       <h1>Save the relay secret</h1>
       <p>
-        It is shown only once. Your daemon uses it to check that deliveries come from the relay.
+        It is shown only once. Every installation you register signs its deliveries with it, so your
+        daemon needs only this one secret.
       </p>
       <div class="field">
         <label for="secret">Secret</label>
@@ -372,14 +406,17 @@ EOF
         >
       </div>
       <div class="form-actions">
-        <form class="inline" method="post" action="/account/test">
-          <input type="hidden" name="installation" value="${installation}" /><button
-            class="btn primary"
-            type="submit"
-          >
-            Send a test delivery
-          </button>
-        </form>
+        ${
+          registered
+            ? html`<form class="inline" method="post" action="/account/test">
+                <input
+                  type="hidden"
+                  name="installation"
+                  value="${registered.installation}"
+                /><button class="btn primary" type="submit">Send a test delivery</button>
+              </form>`
+            : ""
+        }
         <a class="btn" href="/account">Go to my account</a>
       </div>
     </div>

@@ -3,9 +3,11 @@ import * as z from "zod"
 import {
   InstallationCore,
   RECORD_LIMIT,
+  type Send,
   type SendResult,
   SponsorsCore,
   type Store,
+  UserCore,
 } from "../src/core.ts"
 import {
   weekOf,
@@ -16,6 +18,7 @@ import {
   retryAfter,
   sign,
   verify,
+  type Account,
   type RunRecord,
 } from "../src/lib.ts"
 import { appJwt, readSession, signSession } from "../src/github.ts"
@@ -208,220 +211,160 @@ describe("parsing and planning", () => {
   })
 })
 
-describe("installation", () => {
-  const settings = { free: 1, delaySeconds: 600, maintainer: "conao3" }
+const settings = { free: 1, delaySeconds: 600, maintainer: "conao3" }
+const ok = async (): Promise<SendResult> => ({ status: 202, body: "" })
 
-  test("delivers at once under the quota and later over it, with one notice", async () => {
-    const posts: { url: string; body: string; signature: string }[] = []
-    const store = new MemoryStore()
-    const core = new InstallationCore(
-      store,
-      settings,
-      async () => false,
-      async (url, body, headers) => {
-        posts.push({ url, body, signature: headers["X-Lookout-Signature-256"] ?? "" })
+function setup(options: { sponsor?: boolean; send?: Send } = {}) {
+  const users = new Map<number, UserCore>()
+  const userOf = (a: Account) => {
+    let core = users.get(a.id)
+    if (!core) {
+      core = new UserCore(new MemoryStore(), settings, async () => options.sponsor ?? false)
+      users.set(a.id, core)
+    }
+    return core
+  }
+  const installation = () =>
+    new InstallationCore(new MemoryStore(), (a) => userOf(a), options.send ?? ok)
+  return { userOf, installation }
+}
+
+describe("users and installations", () => {
+  test("one user's installations share the weekly quota and the notice", async () => {
+    const posts: { delivery: string; delayed: boolean; notice: string | null }[] = []
+    const { userOf, installation } = setup({
+      send: async (_u, body) => {
+        posts.push(JSON.parse(body))
         return { status: 202, body: "" }
       },
-    )
-    expect(await core.accept("d0", run("completed"), account, 0)).toBe(false)
-    const secret = await core.register("https://daemon.test/relay", account)
-    expect(await core.accept("d1", run("completed", 1), account, 1000)).toBe(true)
-    expect(await core.accept("d2", run("completed", 2), account, 1000)).toBe(true)
-    expect(await core.accept("d3", run("completed", 3), account, 1000)).toBe(true)
-    await core.drain(1000)
-    expect(posts.map((p) => JSON.parse(p.body).delivery)).toEqual(["d1"])
-    expect(await verify(secret, posts[0]!.body, posts[0]!.signature)).toBe(true)
-    expect(store.alarm).toBe(601000)
-    await core.drain(601000)
-    const delayed = posts.slice(1).map((p) => JSON.parse(p.body))
-    expect(delayed.map((d) => [d.delivery, d.delayed, d.notice !== null])).toEqual([
+    })
+    const mine = installation()
+    const org = installation()
+    expect(await mine.accept("d0", run("completed"), 0)).toBe(false)
+    await mine.register("https://daemon.test/relay", account, account, 0)
+    await org.register("https://daemon.test/relay", account, { id: 9, login: "octo-org" }, 0)
+    await userOf(account).ensureSecret(account)
+    await mine.accept("d1", run("completed", 1), 1000)
+    await org.accept("d2", run("completed", 2), 1000)
+    await org.accept("d3", run("completed", 3), 1000)
+    await mine.drain(1000)
+    await org.drain(1000)
+    expect(posts.map((p) => p.delivery)).toEqual(["d1"])
+    await org.drain(601000)
+    expect(posts.slice(1).map((p) => [p.delivery, p.delayed, p.notice !== null])).toEqual([
       ["d2", true, true],
       ["d3", true, false],
     ])
+    expect(await userOf(account).usage(account, 1000)).toMatchObject({ count: 3, delayed: true })
   })
 
-  test("a sponsor is never delayed", async () => {
-    const posts: string[] = []
-    const core = new InstallationCore(
-      new MemoryStore(),
-      settings,
-      async () => true,
-      async (_u, body) => {
-        posts.push(JSON.parse(body).delivery)
+  test("deliveries are signed with the owner's secret, and rotating it applies at once", async () => {
+    const seen: { body: string; signature: string }[] = []
+    const { userOf, installation } = setup({
+      send: async (_u, body, headers) => {
+        seen.push({ body, signature: headers["X-Lookout-Signature-256"] ?? "" })
         return { status: 202, body: "" }
       },
-    )
-    await core.register("https://daemon.test/relay", account)
-    for (const d of ["a", "b", "c"]) await core.accept(d, run("completed"), account, 5)
-    await core.drain(5)
-    expect(posts).toEqual(["a", "b", "c"])
-  })
-
-  test("a failed delivery is retried a minute later", async () => {
-    let up = false
-    const store = new MemoryStore()
-    const core = new InstallationCore(
-      store,
-      settings,
-      async () => false,
-      async (): Promise<SendResult> =>
-        up ? { status: 202, body: "" } : { error: "could not connect" },
-    )
-    await core.register("https://daemon.test/relay", account)
-    await core.accept("d1", run("completed"), account, 0)
-    await core.drain(0)
-    expect(store.alarm).toBe(60000)
-    up = true
-    await core.drain(60000)
-    expect((await store.list({ prefix: "q:" })).size).toBe(0)
-  })
-})
-
-describe("maintainer", () => {
-  test("the maintainer's installation is never delayed and is marked", async () => {
-    const posts: boolean[] = []
-    const maintainer = { id: 4703128, login: "conao3" }
-    const core = new InstallationCore(
-      new MemoryStore(),
-      { free: 1, delaySeconds: 600, maintainer: "conao3" },
-      async () => false,
-      async (_u, body) => {
-        posts.push(JSON.parse(body).delayed)
-        return { status: 202, body: "" }
-      },
-    )
-    await core.register("https://daemon.test/relay", maintainer, 0)
-    for (const d of ["a", "b", "c"]) await core.accept(d, run("completed"), maintainer, 5)
-    await core.drain(5)
-    expect(posts).toEqual([false, false, false])
-    const overview = await core.overview(5)
-    expect(overview).toMatchObject({ maintainer: true, sponsor: true, delayed: false, count: 3 })
-  })
-})
-
-describe("sponsors", () => {
-  test("webhook records win over the cached check, which lasts a day", async () => {
-    let calls = 0
-    const core = new SponsorsCore(new MemoryStore(), async () => {
-      calls++
-      return true
     })
-    expect(await core.isSponsor(account, 0)).toBe(true)
-    expect(await core.isSponsor(account, 1000)).toBe(true)
-    expect(calls).toBe(1)
-    await core.record(account, false)
-    expect(await core.isSponsor(account, 2000)).toBe(false)
+    const inst = installation()
+    await inst.register("https://daemon.test/relay", account, account, 0)
+    const first = await userOf(account).ensureSecret(account)
+    expect(first.created).toBe(true)
+    expect((await userOf(account).ensureSecret(account)).created).toBe(false)
+    await inst.accept("d1", run("queued", 1), 0)
+    await inst.drain(0)
+    const second = await userOf(account).rotate(account)
+    await inst.accept("d2", run("queued", 2), 0)
+    await inst.drain(0)
+    expect(await verify(first.secret, seen[0]!.body, seen[0]!.signature)).toBe(true)
+    expect(await verify(second, seen[1]!.body, seen[1]!.signature)).toBe(true)
+    expect(await verify(first.secret, seen[1]!.body, seen[1]!.signature)).toBe(false)
   })
-})
 
-describe("records and account operations", () => {
-  const settings = { free: 1, delaySeconds: 600, maintainer: "conao3" }
-  const ok = async (): Promise<SendResult> => ({ status: 202, body: "" })
+  test("a sponsor and the maintainer are never delayed", async () => {
+    for (const [owner, sponsor] of [
+      [account, true],
+      [{ id: 4703128, login: "conao3" }, false],
+    ] as const) {
+      const delays: boolean[] = []
+      const { userOf, installation } = setup({
+        sponsor,
+        send: async (_u, body) => {
+          delays.push(JSON.parse(body).delayed)
+          return { status: 202, body: "" }
+        },
+      })
+      const inst = installation()
+      await inst.register("https://daemon.test/relay", owner, account, 0)
+      await userOf(owner).ensureSecret(owner)
+      for (const d of ["a", "b", "c"]) await inst.accept(d, run("completed"), 5)
+      await inst.drain(5)
+      expect(delays).toEqual([false, false, false])
+      const usage = await userOf(owner).usage(owner, 5)
+      expect(usage).toMatchObject({
+        sponsor: true,
+        delayed: false,
+        maintainer: owner.login === "conao3",
+      })
+    }
+  })
 
-  test("each run leaves a record that drain updates", async () => {
+  test("a failed delivery is retried, and retry now skips the quota delay's wait only for failures", async () => {
     let up = false
-    const store = new MemoryStore()
-    const core = new InstallationCore(
-      store,
-      settings,
-      async () => false,
-      async () => (up ? { status: 202, body: "" } : { status: 503, body: "" }),
-    )
-    await core.register("https://daemon.test/relay", account, 0)
-    await core.accept("d1", run("completed", 1), account, 1000)
-    let overview = await core.overview(1000)
-    expect(overview.records.map((r) => [r.delivery, r.result])).toEqual([["d1", "queued"]])
-    await core.drain(1000)
-    overview = await core.overview(1000)
-    expect(overview.records[0]).toMatchObject({ result: "retrying", attempts: 1, httpStatus: 503 })
-    expect(overview.queue.size).toBe(1)
+    const { userOf, installation } = setup({
+      send: async () => (up ? { status: 202, body: "" } : { status: 503, body: "" }),
+    })
+    const inst = installation()
+    await inst.register("https://daemon.test/relay", account, account, 0)
+    await userOf(account).ensureSecret(account)
+    await inst.accept("d1", run("completed", 1), 1000)
+    await inst.accept("d2", run("completed", 2), 1000)
+    await inst.drain(1000)
+    let overview = await inst.overview()
+    expect(overview.records.map((r) => [r.delivery, r.result, r.attempts])).toEqual([
+      ["d2", "queued", 0],
+      ["d1", "retrying", 1],
+    ])
     up = true
-    expect(await core.retryNow(2000)).toBe(1)
-    await core.drain(2000)
-    overview = await core.overview(2000)
-    expect(overview.records[0]).toMatchObject({ result: "delivered", attempts: 2, httpStatus: 202 })
-    expect(overview.queue.size).toBe(0)
-  })
-
-  test("retry now leaves deliveries delayed by the quota alone", async () => {
-    const store = new MemoryStore()
-    const core = new InstallationCore(store, settings, async () => false, ok)
-    await core.register("https://daemon.test/relay", account, 0)
-    await core.accept("d1", run("completed", 1), account, 1000)
-    await core.accept("d2", run("completed", 2), account, 1000)
-    await core.drain(1000)
-    expect(await core.retryNow(1000)).toBe(0)
-    const overview = await core.overview(1000)
-    expect(overview.delayed).toBe(true)
-    expect(overview.records.map((r) => [r.delivery, r.result, r.delayed])).toEqual([
-      ["d2", "queued", true],
-      ["d1", "delivered", false],
+    expect(await inst.retryNow(2000)).toBe(1)
+    await inst.drain(2000)
+    overview = await inst.overview()
+    expect(overview.records.map((r) => [r.delivery, r.result])).toEqual([
+      ["d2", "queued"],
+      ["d1", "delivered"],
     ])
   })
 
   test("deliveries older than three days are dropped", async () => {
-    const store = new MemoryStore()
-    const core = new InstallationCore(
-      store,
-      settings,
-      async () => false,
-      async () => ({
-        error: "could not connect",
-      }),
-    )
-    await core.register("https://daemon.test/relay", account, 0)
-    await core.accept("d1", run("completed", 1), account, 0)
-    await core.drain(3 * 24 * 3600 * 1000 + 1)
-    expect((await core.overview(0)).records[0]).toMatchObject({
+    const { userOf, installation } = setup({ send: async () => ({ error: "could not connect" }) })
+    const inst = installation()
+    await inst.register("https://daemon.test/relay", account, account, 0)
+    await userOf(account).ensureSecret(account)
+    await inst.accept("d1", run("completed", 1), 0)
+    await inst.drain(3 * 24 * 3600 * 1000 + 1)
+    expect((await inst.overview()).records[0]).toMatchObject({
       result: "dropped",
       httpStatus: null,
     })
   })
 
-  test("only the newest records are kept", async () => {
-    const store = new MemoryStore()
-    const core = new InstallationCore(store, { ...settings, free: 1000 }, async () => false, ok)
-    await core.register("https://daemon.test/relay", account, 0)
-    for (let i = 0; i < RECORD_LIMIT + 5; i++)
-      await core.accept(`d${i}`, run("queued", i), account, i)
-    const records = (await core.overview(0)).records
+  test("only the newest records are kept, and unregistering deletes them", async () => {
+    const { userOf, installation } = setup()
+    const inst = installation()
+    await inst.register("https://daemon.test/relay", account, account, 0)
+    await userOf(account).ensureSecret(account)
+    for (let i = 0; i < RECORD_LIMIT + 5; i++) await inst.accept(`d${i}`, run("queued", i), i)
+    const records = (await inst.overview()).records
     expect(records).toHaveLength(RECORD_LIMIT)
     expect(records[0]?.delivery).toBe(`d${RECORD_LIMIT + 4}`)
+    expect(await inst.setEndpoint("https://other.test/relay")).toBe(true)
+    expect((await inst.overview()).registration?.endpoint).toBe("https://other.test/relay")
+    await inst.unregister()
+    expect(await inst.overview()).toMatchObject({ registration: null, records: [] })
+    expect(await inst.setEndpoint("https://x.test/relay")).toBe(false)
   })
 
-  test("the endpoint changes without a new secret, and rotate replaces the secret", async () => {
-    const signatures: string[] = []
-    const store = new MemoryStore()
-    const core = new InstallationCore(
-      store,
-      settings,
-      async () => false,
-      async (url, body, headers) => {
-        signatures.push(`${url} ${headers["X-Lookout-Signature-256"]} ${body}`)
-        return { status: 202, body: "" }
-      },
-    )
-    expect(await core.setEndpoint("https://x.test/relay")).toBe(false)
-    expect(await core.rotate()).toBeNull()
-    const first = await core.register("https://a.test/relay", account, 0)
-    expect(await core.setEndpoint("https://b.test/relay")).toBe(true)
-    await core.accept("d1", run("queued", 1), account, 0)
-    await core.drain(0)
-    const second = await core.rotate()
-    expect(second).not.toBe(first)
-    await core.accept("d2", run("queued", 2), account, 0)
-    await core.drain(0)
-    const [one, two] = signatures.map((s) => s.split(" "))
-    expect(one?.[0]).toBe("https://b.test/relay")
-    expect(await verify(first, one?.slice(2).join(" ") ?? "", one?.[1] ?? null)).toBe(true)
-    expect(await verify(second ?? "", two?.slice(2).join(" ") ?? "", two?.[1] ?? null)).toBe(true)
-    await core.unregister()
-    const overview = await core.overview(0)
-    expect(overview.registration).toBeNull()
-    expect(overview.records).toEqual([])
-  })
-
-  test("a ping is signed, marked, and reports the daemon's answer", async () => {
+  test("a ping is signed with the owner's secret and reports the daemon's answer", async () => {
     const answers: SendResult[] = [
       { status: 200, body: '{"version":"0.1.3"}' },
       { status: 401, body: "" },
@@ -429,22 +372,26 @@ describe("records and account operations", () => {
     ]
     let seen: Record<string, string> = {}
     let secret = ""
-    const core = new InstallationCore(
-      new MemoryStore(),
-      settings,
-      async () => false,
-      async (_u, body, headers) => {
+    const { userOf, installation } = setup({
+      send: async (_u, body, headers) => {
         seen = headers
         expect(await verify(secret, body, headers["X-Lookout-Signature-256"] ?? null)).toBe(true)
         return answers.shift() ?? { status: 500, body: "" }
       },
-    )
-    expect(await core.ping()).toEqual({ ok: false, status: null, reason: "nothing is registered" })
-    secret = await core.register("https://daemon.test/relay", account, 0)
-    expect(await core.ping()).toEqual({ ok: true, version: "0.1.3" })
+    })
+    const inst = installation()
+    expect(await inst.ping()).toEqual({ ok: false, status: null, reason: "nothing is registered" })
+    await inst.register("https://daemon.test/relay", account, account, 0)
+    expect(await inst.ping()).toEqual({
+      ok: false,
+      status: null,
+      reason: "there is no relay secret",
+    })
+    secret = (await userOf(account).ensureSecret(account)).secret
+    expect(await inst.ping()).toEqual({ ok: true, version: "0.1.3" })
     expect(seen["X-Lookout-Event"]).toBe("ping")
-    expect(await core.ping()).toEqual({ ok: false, status: 401, reason: "HTTP 401" })
-    expect(await core.ping()).toEqual({ ok: false, status: null, reason: "could not connect" })
+    expect(await inst.ping()).toEqual({ ok: false, status: 401, reason: "HTTP 401" })
+    expect(await inst.ping()).toEqual({ ok: false, status: null, reason: "could not connect" })
   })
 
   test("ping results read as next steps", () => {
@@ -464,6 +411,21 @@ describe("records and account operations", () => {
     expect(pingMessage({ ok: false, status: null, reason: "could not connect" }).text).toBe(
       "Could not reach your daemon: could not connect.",
     )
+  })
+})
+
+describe("sponsors", () => {
+  test("webhook records win over the cached check, which lasts a day", async () => {
+    let calls = 0
+    const core = new SponsorsCore(new MemoryStore(), async () => {
+      calls++
+      return true
+    })
+    expect(await core.isSponsor(account, 0)).toBe(true)
+    expect(await core.isSponsor(account, 1000)).toBe(true)
+    expect(calls).toBe(1)
+    await core.record(account, false)
+    expect(await core.isSponsor(account, 2000)).toBe(false)
   })
 })
 
@@ -521,38 +483,45 @@ describe("pages", () => {
     expect(page).not.toContain("style=")
   })
 
-  test("the account page lists records and escapes the endpoint", () => {
+  test("the account page shows the user's week and each installation's records", () => {
+    const record = {
+      delivery: "d1",
+      receivedAt: Date.UTC(2026, 10, 28, 5, 58, 20),
+      repo: "octo/repo",
+      sha: "f5c4255aaaa",
+      workflow: "CI",
+      status: "completed",
+      delayed: true,
+      attempts: 2,
+      result: "retrying" as const,
+      dueAt: Date.UTC(2026, 10, 28, 6, 4),
+      httpStatus: 503,
+    }
     const page = accountPage(
       "octo",
+      {
+        week: "2026-11-23",
+        count: 614,
+        free: 500,
+        delaySeconds: 600,
+        sponsor: false,
+        maintainer: false,
+        delayed: true,
+        hasSecret: true,
+      },
       [
         {
           installation: { id: 3, account, allRepositories: false },
           overview: {
-            registration: { endpoint: 'https://a.test/relay?"x', registeredAt: 0 },
-            week: "2026-11-23",
-            count: 3214,
-            free: 3000,
-            delaySeconds: 600,
-            sponsor: false,
-            maintainer: false,
-            delayed: true,
+            registration: { endpoint: 'https://a.test/relay?"x', owner: account, registeredAt: 0 },
             queue: { size: 1, nextAt: Date.UTC(2026, 10, 28, 6, 4) },
-            records: [
-              {
-                delivery: "d1",
-                receivedAt: Date.UTC(2026, 10, 28, 5, 58, 20),
-                repo: "octo/repo",
-                sha: "f5c4255aaaa",
-                workflow: "CI",
-                status: "completed",
-                delayed: true,
-                attempts: 2,
-                result: "retrying",
-                dueAt: Date.UTC(2026, 10, 28, 6, 4),
-                httpStatus: 503,
-              },
-            ],
+            records: [record],
           },
+          flash: null,
+        },
+        {
+          installation: { id: 4, account: { id: 9, login: "octo-org" }, allRepositories: true },
+          overview: { registration: null, queue: { size: 0, nextAt: null }, records: [] },
           flash: null,
         },
       ],
@@ -560,16 +529,22 @@ describe("pages", () => {
     ).value.replace(/\s+/g, " ")
     expect(page).toContain("https://a.test/relay?&quot;x")
     expect(page).toContain("Deliveries are 10 minutes late until Mon Nov 30.")
+    expect(page).toContain("This week, all your installations")
+    expect(page).toContain("614")
     expect(page).toContain("Not answering")
-    expect(page).toContain("Danger zone")
     expect(page).toContain("retrying, 2 tries")
-    expect(page).toContain("3,214")
-    expect(page).toContain("f5c4255")
+    expect(page).toContain("1 of 2 installations registered")
+    expect(page).toContain("Register your daemon")
+    expect(page).toContain("Danger zone")
     expect(page).not.toContain("style=")
   })
 
   test("the secret page offers a copy button and a test delivery", () => {
-    const page = secretPage("octo", "octo", "https://a.test/relay", "abc", 3, false).value
+    const page = secretPage("octo", "abc", {
+      installation: 3,
+      account: "octo",
+      endpoint: "https://a.test/relay",
+    }).value
     expect(page).toContain('data-copy="secret"')
     expect(page).toContain('action="/account/test"')
     expect(page).toContain("Deliveries for octo now go to https://a.test/relay.")

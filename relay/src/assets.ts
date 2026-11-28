@@ -217,6 +217,8 @@ table.dt .r { text-align: right; }
 .dl .s { font-family: var(--mono); font-size: 0.75rem; color: var(--fg-muted); margin-top: 2px; display: flex; gap: 12px; }
 .dl .time { color: var(--fg-muted); font-size: 0.75rem; }
 .empty { padding: 24px 16px; color: var(--fg-muted); text-align: center; }
+.records { margin-top: 16px; }
+.unregister { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 16px; }
 
 /* forms */
 .narrow { max-width: 640px; margin: 48px auto 0; }

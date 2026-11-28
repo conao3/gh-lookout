@@ -5,14 +5,18 @@ import {
   InstallationCore,
   type Overview,
   type SendResult,
+  type Settings,
   SponsorsCore,
   type Store,
+  type Usage,
+  UserCore,
 } from "./core.ts"
 import { appJwt, installationToken, isSponsoredBy } from "./github.ts"
 import { INSTALL_URL, asset, html, htmlResponse, icon } from "./html.ts"
 import {
   type Account,
   type PingResult,
+  type Plan,
   type RunRecord,
   parseWorkflowRun,
   pingMessage,
@@ -57,6 +61,7 @@ const STATE_COOKIE = "lookout_oauth_state"
 
 export interface Env {
   INSTALLATIONS: DurableObjectNamespace<Installation>
+  USERS: DurableObjectNamespace<User>
   SPONSORS: DurableObjectNamespace<Sponsors>
   FREE_COMPLETED_PER_WEEK: string
   DELAY_SECONDS: string
@@ -101,34 +106,68 @@ async function send(
   }
 }
 
+function settings(env: Env): Settings {
+  return {
+    free: Number(env.FREE_COMPLETED_PER_WEEK),
+    delaySeconds: Number(env.DELAY_SECONDS),
+    maintainer: env.MAINTAINER,
+  }
+}
+
+function user(env: Env, account: Account): DurableObjectStub<User> {
+  return env.USERS.get(env.USERS.idFromName(String(account.id)))
+}
+
+export class User extends DurableObject<Env> {
+  private core(): UserCore {
+    return new UserCore(store(this.ctx.storage), settings(this.env), (account) =>
+      this.env.SPONSORS.get(this.env.SPONSORS.idFromName("global")).isSponsor(account),
+    )
+  }
+
+  ensureSecret(account: Account): Promise<{ secret: string; created: boolean }> {
+    return this.core().ensureSecret(account)
+  }
+
+  rotate(account: Account): Promise<string> {
+    return this.core().rotate(account)
+  }
+
+  secret(): Promise<string | null> {
+    return this.core().secret()
+  }
+
+  decide(run: RunRecord, now: number): Promise<Plan & { noticeText: string | null }> {
+    return this.core().decide(run, now)
+  }
+
+  usage(account: Account): Promise<Usage> {
+    return this.core().usage(account, Date.now())
+  }
+}
+
 export class Installation extends DurableObject<Env> {
   private core(): InstallationCore {
     return new InstallationCore(
       store(this.ctx.storage),
-      {
-        free: Number(this.env.FREE_COMPLETED_PER_WEEK),
-        delaySeconds: Number(this.env.DELAY_SECONDS),
-        maintainer: this.env.MAINTAINER,
+      (account) => {
+        const stub = user(this.env, account)
+        return { decide: (run, now) => stub.decide(run, now), secret: () => stub.secret() }
       },
-      (account) => this.env.SPONSORS.get(this.env.SPONSORS.idFromName("global")).isSponsor(account),
       send,
     )
   }
 
-  accept(delivery: string, run: RunRecord, account: Account): Promise<boolean> {
-    return this.core().accept(delivery, run, account, Date.now())
+  accept(delivery: string, run: RunRecord): Promise<boolean> {
+    return this.core().accept(delivery, run, Date.now())
   }
 
-  register(endpoint: string, account: Account): Promise<string> {
-    return this.core().register(endpoint, account, Date.now())
+  register(endpoint: string, owner: Account, account: Account): Promise<void> {
+    return this.core().register(endpoint, owner, account, Date.now())
   }
 
   setEndpoint(endpoint: string): Promise<boolean> {
     return this.core().setEndpoint(endpoint)
-  }
-
-  rotate(): Promise<string | null> {
-    return this.core().rotate()
   }
 
   retryNow(): Promise<number> {
@@ -140,7 +179,7 @@ export class Installation extends DurableObject<Env> {
   }
 
   overview(): Promise<Overview> {
-    return this.core().overview(Date.now())
+    return this.core().overview()
   }
 
   unregister(): Promise<void> {
@@ -183,8 +222,7 @@ async function githubWebhook(request: Request, env: Env): Promise<Response> {
   const delivery = request.headers.get("X-GitHub-Delivery") ?? crypto.randomUUID()
   if (event === "workflow_run") {
     const parsed = parseWorkflowRun(body)
-    if (parsed)
-      await installation(env, parsed.installation).accept(delivery, parsed.run, parsed.account)
+    if (parsed) await installation(env, parsed.installation).accept(delivery, parsed.run)
   } else if (event === "installation") {
     const payload = InstallationEvent.safeParse(JSON.parse(body))
     if (payload.success && payload.data.action === "deleted") {
@@ -309,6 +347,10 @@ async function callback(request: Request, env: Env): Promise<Response> {
 
 const DONE: Record<string, Flash> = {
   endpoint: { tone: "ok", text: "The endpoint was saved. The secret did not change." },
+  registered: {
+    tone: "ok",
+    text: "Registered. Deliveries are signed with your existing relay secret, so the daemon needs no change.",
+  },
   retry: { tone: "ok", text: "The waiting deliveries are being sent now." },
   "retry-none": { tone: "ok", text: "No delivery was waiting for a retry." },
   unregistered: {
@@ -322,15 +364,23 @@ async function accountView(
   session: Session,
   flashFor: { installation: number | null; flash: Flash } | null,
 ): Promise<Response> {
-  const entries: AccountEntry[] = await Promise.all(
-    session.installations.map(async (i) => ({
-      installation: i,
-      overview: await installation(env, i.id).overview(),
-      flash: flashFor && flashFor.installation === i.id ? flashFor.flash : null,
-    })),
-  )
+  const owner = ownerOf(session)
+  const [usage, entries] = await Promise.all([
+    user(env, owner).usage(owner),
+    Promise.all(
+      session.installations.map(async (i): Promise<AccountEntry> => ({
+        installation: i,
+        overview: await installation(env, i.id).overview(),
+        flash: flashFor && flashFor.installation === i.id ? flashFor.flash : null,
+      })),
+    ),
+  ])
   const pageFlash = flashFor && flashFor.installation === null ? flashFor.flash : null
-  return htmlResponse(accountPage(session.login, entries, pageFlash))
+  return htmlResponse(accountPage(session.login, usage, entries, pageFlash))
+}
+
+function ownerOf(session: Session): Account {
+  return { id: session.userId, login: session.login }
 }
 
 function endpointOf(value: string): string | null {
@@ -361,6 +411,13 @@ async function accountAction(request: Request, env: Env, action: string): Promis
   const field = (name: string) => {
     const value = form.get(name)
     return typeof value === "string" ? value.trim() : ""
+  }
+  const owner = ownerOf(session)
+  if (action === "rotate") {
+    const secret = await user(env, owner).rotate(owner)
+    return htmlResponse(secretPage(session.login, secret, null), 200, {
+      "Cache-Control": "no-store",
+    })
   }
   const chosen: SessionInstallation | undefined = session.installations.find(
     (i) => String(i.id) === field("installation"),
@@ -395,28 +452,15 @@ async function accountAction(request: Request, env: Env, action: string): Promis
       if (action === "endpoint" && (await stub.setEndpoint(endpoint))) {
         return redirect(`/account?i=${chosen.id}&done=endpoint`)
       }
-      const secret = await stub.register(endpoint, chosen.account)
+      await stub.register(endpoint, owner, chosen.account)
+      const { secret, created } = await user(env, owner).ensureSecret(owner)
+      if (!created) return redirect(`/account?i=${chosen.id}&done=registered`)
       return htmlResponse(
-        secretPage(session.login, chosen.account.login, endpoint, secret, chosen.id, false),
-        200,
-        {
-          "Cache-Control": "no-store",
-        },
-      )
-    }
-    case "rotate": {
-      const secret = await stub.rotate()
-      const overview = await stub.overview()
-      if (!secret || !overview.registration) return redirect("/account")
-      return htmlResponse(
-        secretPage(
-          session.login,
-          chosen.account.login,
-          overview.registration.endpoint,
-          secret,
-          chosen.id,
-          true,
-        ),
+        secretPage(session.login, secret, {
+          installation: chosen.id,
+          account: chosen.account.login,
+          endpoint,
+        }),
         200,
         { "Cache-Control": "no-store" },
       )

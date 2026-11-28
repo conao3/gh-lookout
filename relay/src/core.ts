@@ -1,6 +1,7 @@
 import {
   type Account,
   type PingResult,
+  type Plan,
   type RelayDelivery,
   type RunRecord,
   weekOf,
@@ -23,9 +24,9 @@ export interface Store {
 
 export interface Registration {
   endpoint: string
-  secret: string
+  owner: Account
   account: Account
-  registeredAt?: number
+  registeredAt: number
 }
 
 /** What a POST to the daemon returned: its HTTP status and body, or why it could not be sent. */
@@ -67,9 +68,7 @@ export interface Settings {
   maintainer: string
 }
 
-/** Everything the account page shows for one installation. */
-export interface Overview {
-  registration: { endpoint: string; registeredAt: number | null } | null
+export interface Usage {
   week: string
   count: number
   free: number
@@ -77,8 +76,18 @@ export interface Overview {
   sponsor: boolean
   maintainer: boolean
   delayed: boolean
+  hasSecret: boolean
+}
+
+export interface Overview {
+  registration: { endpoint: string; owner: Account; registeredAt: number } | null
   queue: { size: number; nextAt: number | null }
   records: DeliveryRecord[]
+}
+
+export interface Owner {
+  decide(run: RunRecord, now: number): Promise<Plan & { noticeText: string | null }>
+  secret(): Promise<string | null>
 }
 
 /** How many delivery records an installation keeps. */
@@ -93,41 +102,112 @@ function newSecret(): string {
   return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("")
 }
 
-/** One GitHub App installation: its endpoint, its weekly count, its queue and its records. */
-export class InstallationCore {
+function isRegistration(value: unknown): value is Registration {
+  return typeof value === "object" && value !== null && "owner" in value && "endpoint" in value
+}
+
+export class UserCore {
   constructor(
     private store: Store,
     private settings: Settings,
     private isSponsor: (account: Account) => Promise<boolean>,
+  ) {}
+
+  async ensureSecret(account: Account): Promise<{ secret: string; created: boolean }> {
+    await this.store.put("account", account)
+    const existing = await this.store.get<string>("secret")
+    if (existing) return { secret: existing, created: false }
+    const secret = newSecret()
+    await this.store.put("secret", secret)
+    return { secret, created: true }
+  }
+
+  async rotate(account: Account): Promise<string> {
+    await this.store.put("account", account)
+    const secret = newSecret()
+    await this.store.put("secret", secret)
+    return secret
+  }
+
+  async secret(): Promise<string | null> {
+    return (await this.store.get<string>("secret")) ?? null
+  }
+
+  async decide(run: RunRecord, now: number): Promise<Plan & { noticeText: string | null }> {
+    const week = weekOf(now)
+    const countBefore = (await this.store.get<number>(`count:${week}`)) ?? 0
+    const noticed = (await this.store.get<boolean>(`noticed:${week}`)) ?? false
+    const decided = plan({
+      run,
+      countBefore,
+      sponsor: await this.paid(),
+      free: this.settings.free,
+      delaySeconds: this.settings.delaySeconds,
+      noticed,
+      now,
+    })
+    await this.store.put(`count:${week}`, decided.count)
+    if (decided.notice) await this.store.put(`noticed:${week}`, true)
+    return {
+      ...decided,
+      noticeText: decided.notice
+        ? noticeText(this.settings.maintainer, this.settings.free, this.settings.delaySeconds)
+        : null,
+    }
+  }
+
+  async usage(account: Account, now: number): Promise<Usage> {
+    await this.store.put("account", account)
+    const week = weekOf(now)
+    const count = (await this.store.get<number>(`count:${week}`)) ?? 0
+    const maintainer = this.isMaintainer(account)
+    const sponsor = maintainer || (await this.isSponsor(account))
+    return {
+      week,
+      count,
+      free: this.settings.free,
+      delaySeconds: this.settings.delaySeconds,
+      sponsor,
+      maintainer,
+      delayed: !sponsor && count > this.settings.free,
+      hasSecret: (await this.store.get<string>("secret")) !== undefined,
+    }
+  }
+
+  private async paid(): Promise<boolean> {
+    const account = await this.store.get<Account>("account")
+    if (!account) return false
+    return this.isMaintainer(account) || (await this.isSponsor(account))
+  }
+
+  private isMaintainer(account: Account): boolean {
+    return account.login.toLowerCase() === this.settings.maintainer.toLowerCase()
+  }
+}
+
+/** One GitHub App installation: its endpoint, its owner, its queue and its records. */
+export class InstallationCore {
+  constructor(
+    private store: Store,
+    private owner: (account: Account) => Owner,
     private send: Send,
   ) {}
 
-  async register(endpoint: string, account: Account, now = Date.now()): Promise<string> {
-    const secret = newSecret()
+  async register(endpoint: string, owner: Account, account: Account, now: number): Promise<void> {
     await this.store.put("registration", {
       endpoint,
-      secret,
+      owner,
       account,
       registeredAt: now,
     } satisfies Registration)
-    return secret
   }
 
-  /** Change the endpoint and keep the secret. Return false when nothing is registered. */
+  /** Change the endpoint. Return false when nothing is registered. */
   async setEndpoint(endpoint: string): Promise<boolean> {
-    const registration = await this.store.get<Registration>("registration")
+    const registration = await this.registration()
     if (!registration) return false
     await this.store.put("registration", { ...registration, endpoint })
     return true
-  }
-
-  /** Replace the secret; the old one stops working at once. Return null when nothing is registered. */
-  async rotate(): Promise<string | null> {
-    const registration = await this.store.get<Registration>("registration")
-    if (!registration) return null
-    const secret = newSecret()
-    await this.store.put("registration", { ...registration, secret })
-    return secret
   }
 
   async unregister(): Promise<void> {
@@ -138,24 +218,10 @@ export class InstallationCore {
   }
 
   /** Queue a run for delivery. Return false when the installation has no endpoint. */
-  async accept(delivery: string, run: RunRecord, account: Account, now: number): Promise<boolean> {
-    const registration = await this.store.get<Registration>("registration")
+  async accept(delivery: string, run: RunRecord, now: number): Promise<boolean> {
+    const registration = await this.registration()
     if (!registration) return false
-    const week = weekOf(now)
-    const countBefore = (await this.store.get<number>(`count:${week}`)) ?? 0
-    const sponsor = this.isMaintainer(account) || (await this.isSponsor(account))
-    const noticed = (await this.store.get<boolean>(`noticed:${week}`)) ?? false
-    const decided = plan({
-      run,
-      countBefore,
-      sponsor,
-      free: this.settings.free,
-      delaySeconds: this.settings.delaySeconds,
-      noticed,
-      now,
-    })
-    await this.store.put(`count:${week}`, decided.count)
-    if (decided.notice) await this.store.put(`noticed:${week}`, true)
+    const decided = await this.owner(registration.owner).decide(run, now)
     const record = recordKey(now, delivery)
     await this.store.put(record, {
       delivery,
@@ -172,14 +238,7 @@ export class InstallationCore {
     } satisfies DeliveryRecord)
     await this.trimRecords()
     const item: Queued = {
-      delivery: {
-        delivery,
-        run,
-        delayed: decided.delayed,
-        notice: decided.notice
-          ? noticeText(this.settings.maintainer, this.settings.free, this.settings.delaySeconds)
-          : null,
-      },
+      delivery: { delivery, run, delayed: decided.delayed, notice: decided.noticeText },
       attempts: 0,
       firstAt: now,
       record,
@@ -191,7 +250,8 @@ export class InstallationCore {
 
   /** Deliver every queued run that is due, and schedule the next one. */
   async drain(now: number): Promise<void> {
-    const registration = await this.store.get<Registration>("registration")
+    const registration = await this.registration()
+    const secret = registration ? await this.owner(registration.owner).secret() : null
     const queued = await this.store.list<Queued>({ prefix: "q:" })
     let next: number | null = null
     for (const [key, item] of queued) {
@@ -201,11 +261,11 @@ export class InstallationCore {
         continue
       }
       await this.store.delete(key)
-      if (!registration) continue
+      if (!registration || secret === null) continue
       const body = JSON.stringify(item.delivery)
       const sent = await this.send(registration.endpoint, body, {
         "Content-Type": "application/json",
-        "X-Lookout-Signature-256": await sign(registration.secret, body),
+        "X-Lookout-Signature-256": await sign(secret, body),
       })
       const attempts = item.attempts + 1
       const httpStatus = "status" in sent ? sent.status : null
@@ -248,13 +308,15 @@ export class InstallationCore {
 
   /** Send a signed test delivery to the daemon and report what it answered. */
   async ping(): Promise<PingResult> {
-    const registration = await this.store.get<Registration>("registration")
+    const registration = await this.registration()
     if (!registration) return { ok: false, status: null, reason: "nothing is registered" }
+    const secret = await this.owner(registration.owner).secret()
+    if (secret === null) return { ok: false, status: null, reason: "there is no relay secret" }
     const body = JSON.stringify({ delivery: `ping-${crypto.randomUUID()}` })
     const sent = await this.send(registration.endpoint, body, {
       "Content-Type": "application/json",
       "X-Lookout-Event": "ping",
-      "X-Lookout-Signature-256": await sign(registration.secret, body),
+      "X-Lookout-Signature-256": await sign(secret, body),
     })
     if ("error" in sent) return { ok: false, status: null, reason: sent.error }
     if (sent.status === 200) {
@@ -273,28 +335,19 @@ export class InstallationCore {
     return { ok: false, status: sent.status, reason: `HTTP ${sent.status}` }
   }
 
-  async overview(now: number): Promise<Overview> {
-    const registration = await this.store.get<Registration>("registration")
-    const week = weekOf(now)
-    const count = (await this.store.get<number>(`count:${week}`)) ?? 0
-    const maintainer = registration ? this.isMaintainer(registration.account) : false
-    const sponsor = registration
-      ? maintainer || (await this.isSponsor(registration.account))
-      : false
+  async overview(): Promise<Overview> {
+    const registration = await this.registration()
     const queued = await this.store.list<Queued>({ prefix: "q:" })
     const firstKey = queued.keys().next().value
     const records = [...(await this.store.list<DeliveryRecord>({ prefix: "r:" })).values()]
     return {
       registration: registration
-        ? { endpoint: registration.endpoint, registeredAt: registration.registeredAt ?? null }
+        ? {
+            endpoint: registration.endpoint,
+            owner: registration.owner,
+            registeredAt: registration.registeredAt,
+          }
         : null,
-      week,
-      count,
-      free: this.settings.free,
-      delaySeconds: this.settings.delaySeconds,
-      sponsor,
-      maintainer,
-      delayed: !sponsor && count > this.settings.free,
       queue: {
         size: queued.size,
         nextAt: firstKey === undefined ? null : Number(firstKey.split(":")[1]),
@@ -303,8 +356,9 @@ export class InstallationCore {
     }
   }
 
-  private isMaintainer(account: Account): boolean {
-    return account.login.toLowerCase() === this.settings.maintainer.toLowerCase()
+  private async registration(): Promise<Registration | null> {
+    const value = await this.store.get<unknown>("registration")
+    return isRegistration(value) ? value : null
   }
 
   private async updateRecord(key: string, change: Partial<DeliveryRecord>): Promise<void> {

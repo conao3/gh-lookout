@@ -62,7 +62,7 @@ Instead of creating your own GitHub App, you can use the relay at <https://looko
 
 1. Install the [gh-lookout GitHub App](https://github.com/apps/gh-lookout/installations/new) on the repositories to watch.
 2. Run `gh lookout serve` and make it reachable over HTTPS (for example `tailscale funnel --https=10000 --bg http://127.0.0.1:8765`).
-3. Sign in at <https://lookout.conao3.com/account>, register `https://<host>/relay`, and save the secret the page shows once:
+3. Sign in at <https://lookout.conao3.com/account>, register `https://<host>/relay` for each installation, and save the secret the page shows once. You get one secret for all the installations you register:
 
    ```toml
    [relay]
@@ -71,7 +71,7 @@ Instead of creating your own GitHub App, you can use the relay at <https://looko
 
 4. Restart the daemon and press "Send a test delivery". The page shows the version your daemon answers with.
 
-The account page shows this week's count, whether deliveries are delayed, the last 50 deliveries and whether your daemon answered. Each installation gets 500 completed runs a week without delay; after that, deliveries arrive 10 minutes late until the week ends (Monday 00:00 UTC). [Sponsors](https://github.com/sponsors/conao3) are never delayed.
+The account page shows this week's count, whether deliveries are delayed, the last 50 deliveries of each installation and whether your daemon answered. The quota belongs to the GitHub user who registers: all the installations you register share 500 completed runs a week without delay; after that, deliveries arrive 10 minutes late until the week ends (Monday 00:00 UTC). [Sponsors](https://github.com/sponsors/conao3) are never delayed.
 
 ## Configuration
 
