@@ -124,7 +124,16 @@ async fn serve(path: &Path) -> Result<()> {
     let since = store
         .meta("last_received_at")?
         .and_then(|value| value.parse::<u64>().ok());
-    let engine = Engine::new(store, config.hooks.clone(), config.wait);
+    let workflow_probe = Arc::new(catchup::GithubWorkflowProbe::new(
+        &github.api_url,
+        github.token_command.clone(),
+    ));
+    let engine = Engine::with_workflow_probe(
+        store,
+        config.hooks.clone(),
+        config.wait,
+        Some(workflow_probe),
+    );
 
     let listener = tokio::net::TcpListener::bind(config.server.listen)
         .await

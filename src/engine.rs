@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -59,12 +61,22 @@ pub struct CommitState {
     pub notice: Option<String>,
 }
 
+pub type WorkflowCheckFuture<'a> = Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>>;
+
+pub trait WorkflowProbe: Send + Sync {
+    fn has_active_workflows<'a>(&'a self, repo: &'a str) -> WorkflowCheckFuture<'a>;
+}
+
+const ACTIVE_WORKFLOW_CACHE_TTL: u64 = 60;
+
 pub struct Engine {
     pub store: Store,
     pub hooks: Vec<Hook>,
     pub wait: WaitConfig,
     pub changed: Notify,
     pub notice: std::sync::Mutex<Option<String>>,
+    workflow_probe: Option<Arc<dyn WorkflowProbe>>,
+    active_workflows_cache: std::sync::Mutex<BTreeMap<String, u64>>,
 }
 
 /// The attempts that count: the highest attempt of each run id.
@@ -91,13 +103,50 @@ pub fn passed(run: &RunRecord) -> bool {
 
 impl Engine {
     pub fn new(store: Store, hooks: Vec<Hook>, wait: WaitConfig) -> Arc<Self> {
+        Self::with_workflow_probe(store, hooks, wait, None)
+    }
+
+    pub fn with_workflow_probe(
+        store: Store,
+        hooks: Vec<Hook>,
+        wait: WaitConfig,
+        workflow_probe: Option<Arc<dyn WorkflowProbe>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store,
             hooks,
             wait,
             changed: Notify::new(),
             notice: std::sync::Mutex::new(None),
+            workflow_probe,
+            active_workflows_cache: std::sync::Mutex::new(BTreeMap::new()),
         })
+    }
+
+    pub async fn repo_has_no_ci(&self, repo: &str) -> bool {
+        let Some(probe) = &self.workflow_probe else {
+            return false;
+        };
+        let current = now();
+        if let Some(&checked_at) = self.active_workflows_cache.lock().unwrap().get(repo)
+            && current.saturating_sub(checked_at) < ACTIVE_WORKFLOW_CACHE_TTL
+        {
+            return false;
+        }
+        match probe.has_active_workflows(repo).await {
+            Ok(true) => {
+                self.active_workflows_cache
+                    .lock()
+                    .unwrap()
+                    .insert(repo.to_string(), now());
+                false
+            }
+            Ok(false) => true,
+            Err(err) => {
+                tracing::warn!(%repo, "checking repository workflows failed: {err:#}");
+                false
+            }
+        }
     }
 
     /// Verdict of a commit at `now` for a waiter that started at `wait_start`.

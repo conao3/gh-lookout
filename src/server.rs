@@ -310,11 +310,21 @@ async fn wait(
     anyhow::ensure!(sha.len() >= 7, "the commit must have at least 7 characters");
     let start = since.map_or_else(now, |since| since.min(now()));
     let deadline = now() + timeout;
+    let mut checked_workflows = false;
     loop {
         let notified = engine.changed.notified();
         let state = engine.commit_state(repo, sha, start, now())?;
         if state.outcome != Outcome::Pending {
             return Ok(state);
+        }
+        if state.runs.is_empty() && !checked_workflows {
+            checked_workflows = true;
+            if engine.repo_has_no_ci(repo).await {
+                return Ok(CommitState {
+                    outcome: Outcome::NoCi,
+                    ..state
+                });
+            }
         }
         if now() >= deadline {
             return Ok(CommitState {
@@ -323,5 +333,61 @@ async fn wait(
             });
         }
         let _ = tokio::time::timeout(Duration::from_secs(1), notified).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::WaitConfig;
+    use crate::engine::{WorkflowCheckFuture, WorkflowProbe};
+    use crate::store::Store;
+
+    struct StaticProbe(Result<bool, &'static str>);
+
+    impl WorkflowProbe for StaticProbe {
+        fn has_active_workflows<'a>(&'a self, _repo: &'a str) -> WorkflowCheckFuture<'a> {
+            let result = self.0.map_err(|msg| anyhow::anyhow!(msg));
+            Box::pin(async move { result })
+        }
+    }
+
+    fn engine_with_probe(probe: StaticProbe) -> Arc<Engine> {
+        Engine::with_workflow_probe(
+            Store::in_memory().unwrap(),
+            Vec::new(),
+            WaitConfig {
+                settle_seconds: 30,
+                no_ci_seconds: 120,
+            },
+            Some(Arc::new(probe)),
+        )
+    }
+
+    #[tokio::test]
+    async fn wait_returns_no_ci_immediately_when_repo_has_no_active_workflows() {
+        let engine = engine_with_probe(StaticProbe(Ok(false)));
+        let state = wait(&engine, "conao3/idea", "41a20a58", 10, None)
+            .await
+            .unwrap();
+        assert_eq!(state.outcome, Outcome::NoCi);
+    }
+
+    #[tokio::test]
+    async fn wait_keeps_waiting_when_repo_has_active_workflows() {
+        let engine = engine_with_probe(StaticProbe(Ok(true)));
+        let state = wait(&engine, "conao3/gh-lookout", "a43adc3", 0, None)
+            .await
+            .unwrap();
+        assert_eq!(state.outcome, Outcome::Timeout);
+    }
+
+    #[tokio::test]
+    async fn wait_falls_back_when_workflow_probe_errors() {
+        let engine = engine_with_probe(StaticProbe(Err("api down")));
+        let state = wait(&engine, "conao3/idea", "41a20a58", 0, None)
+            .await
+            .unwrap();
+        assert_eq!(state.outcome, Outcome::Timeout);
     }
 }

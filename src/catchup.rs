@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-use crate::engine::Engine;
+use crate::engine::{Engine, WorkflowCheckFuture, WorkflowProbe};
 use crate::github::WorkflowRun;
 
 #[derive(Debug, Deserialize)]
@@ -16,6 +16,21 @@ struct Repo {
 #[derive(Debug, Deserialize)]
 struct Runs {
     workflow_runs: Vec<WorkflowRun>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Workflows {
+    workflows: Vec<Workflow>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Workflow {
+    path: String,
+    state: String,
+}
+
+pub fn is_repo_workflow(path: &str, state: &str) -> bool {
+    state == "active" && path.starts_with(".github/workflows/")
 }
 
 pub struct Client {
@@ -50,6 +65,53 @@ impl Client {
             .error_for_status()
             .with_context(|| format!("GET {url}"))?;
         Ok(response.json().await?)
+    }
+
+    pub async fn has_active_workflows(&self, repo: &str) -> Result<bool> {
+        for page in 1.. {
+            let list: Workflows = self
+                .get(&format!(
+                    "/repos/{repo}/actions/workflows?per_page=100&page={page}"
+                ))
+                .await?;
+            if list
+                .workflows
+                .iter()
+                .any(|wf| is_repo_workflow(&wf.path, &wf.state))
+            {
+                return Ok(true);
+            }
+            if list.workflows.len() < 100 {
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+}
+
+pub struct GithubWorkflowProbe {
+    api_url: String,
+    token_command: Vec<String>,
+}
+
+impl GithubWorkflowProbe {
+    pub fn new(api_url: &str, token_command: Vec<String>) -> Self {
+        Self {
+            api_url: api_url.to_string(),
+            token_command,
+        }
+    }
+}
+
+impl WorkflowProbe for GithubWorkflowProbe {
+    fn has_active_workflows<'a>(&'a self, repo: &'a str) -> WorkflowCheckFuture<'a> {
+        Box::pin(async move {
+            let api_url = self.api_url.clone();
+            let command = self.token_command.clone();
+            let tok = tokio::task::spawn_blocking(move || token(&command)).await??;
+            let client = Client::new(&api_url, tok)?;
+            client.has_active_workflows(repo).await
+        })
     }
 }
 
@@ -106,4 +168,26 @@ pub async fn run(engine: &Arc<Engine>, client: &Client, since: u64) -> Result<us
         }
     }
     Ok(fed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_repo_workflows_from_dynamic_ones() {
+        assert!(is_repo_workflow(".github/workflows/ci.yml", "active"));
+        assert!(!is_repo_workflow(
+            ".github/workflows/ci.yml",
+            "disabled_manually"
+        ));
+        assert!(!is_repo_workflow(
+            "dynamic/dependabot/dependabot-updates",
+            "active"
+        ));
+        assert!(!is_repo_workflow(
+            "dynamic/dependabot/update-graph",
+            "active"
+        ));
+    }
 }
