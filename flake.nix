@@ -93,6 +93,8 @@
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
             buildInputs = [ pkgs.sqlite ];
+            dontCargoUseSystemLibs = true;
+            SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
             LEANFRAN_OFFLINE = "1";
             meta = {
               mainProgram = "gh-lookout";
