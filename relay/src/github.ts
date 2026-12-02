@@ -233,7 +233,7 @@ async function userApi(path: string, token: string | null, now = Date.now()): Pr
     headers: token
       ? headers(token)
       : { Accept: "application/vnd.github+json", "User-Agent": "gh-lookout-relay" },
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(10_000),
   })
   if (!response.ok) throw responseError(response, now)
