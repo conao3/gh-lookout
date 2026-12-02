@@ -26,6 +26,41 @@ export interface Account {
   login: string
 }
 
+export const AccountSchema = z.object({ id: z.number(), login: z.string() })
+
+const InstallationId = z.object({ id: z.number() })
+
+export const InstallationEvent = z.object({
+  action: z.enum(["deleted", "suspend", "unsuspend"]),
+  installation: InstallationId,
+})
+
+export const InstallationRepositoriesEvent = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("removed"),
+    installation: InstallationId,
+    repositories_removed: z.array(InstallationId),
+  }),
+  z.object({
+    action: z.literal("added"),
+    installation: InstallationId,
+    repositories_added: z.array(InstallationId),
+  }),
+])
+
+export const AuthorizationEvent = z.object({
+  action: z.literal("revoked"),
+  sender: AccountSchema,
+})
+
+export function parseJson(body: string): unknown {
+  try {
+    return JSON.parse(body)
+  } catch {
+    return null
+  }
+}
+
 const encoder = new TextEncoder()
 
 function hex(bytes: ArrayBuffer): string {
@@ -74,21 +109,31 @@ const WorkflowRunPayload = z.object({
     updated_at: z.string(),
   }),
   repository: z.object({
+    id: z.number(),
+    private: z.boolean(),
     full_name: z.string(),
     owner: z.object({ id: z.number(), login: z.string() }),
   }),
-  installation: z.object({ id: z.number() }),
+  installation: InstallationId,
 })
 
-export function parseWorkflowRun(
-  body: string,
-): { installation: number; account: Account; run: RunRecord } | null {
-  const parsed = WorkflowRunPayload.safeParse(JSON.parse(body))
+export interface ParsedWorkflowRun {
+  installation: number
+  account: Account
+  repoId: number
+  isPrivate: boolean
+  run: RunRecord
+}
+
+export function parseWorkflowRun(body: string): ParsedWorkflowRun | null {
+  const parsed = WorkflowRunPayload.safeParse(parseJson(body))
   if (!parsed.success) return null
   const { workflow_run: wr, repository, installation } = parsed.data
   return {
     installation: installation.id,
-    account: { id: repository.owner.id, login: repository.owner.login },
+    account: repository.owner,
+    repoId: repository.id,
+    isPrivate: repository.private,
     run: {
       repo: repository.full_name,
       run_id: wr.id,
@@ -138,18 +183,23 @@ export function plan(args: {
 }
 
 export function retryAfter(attempts: number, firstAt: number, now: number): number | null {
-  if (now - firstAt > 3 * 24 * 3600 * 1000) return null
+  if (now - firstAt >= 3 * 24 * 3600 * 1000) return null
   const steps = [60, 300, 1800]
   return steps[Math.min(attempts - 1, steps.length - 1)] ?? 1800
 }
 
-export function queueKey(dueAt: number, delivery: string): string {
-  return `q:${String(dueAt).padStart(15, "0")}:${delivery}`
-}
+export const timeKey = (at: number) => String(at).padStart(15, "0")
+export const keyTime = (key: string) => Number(key.split(":")[1])
+
+export const queueKey = (dueAt: number, installationId: number, delivery: string) =>
+  `q:${timeKey(dueAt)}:${installationId}:${delivery}`
+
+export const recordKey = (receivedAt: number, installationId: number, delivery: string) =>
+  `r:${timeKey(receivedAt)}:${installationId}:${delivery}`
 
 export function noticeText(maintainer: string, free: number, delaySeconds: number): string {
   return (
-    `gh-lookout relay: this installation passed ${free} completed runs this week, ` +
+    `gh-lookout relay: your account passed ${free} completed runs this week, ` +
     `so notifications are delayed by ${Math.round(delaySeconds / 60)} minutes. ` +
     `Sponsor https://github.com/sponsors/${maintainer} to remove the delay.`
   )

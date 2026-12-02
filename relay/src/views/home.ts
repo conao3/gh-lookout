@@ -36,8 +36,8 @@ export function homePage({ free, delayMinutes, login }: HomeSettings): Html {
           <a class="btn lg" href="#how-it-works">See how it works</a>
         </div>
         <p class="fine">
-          Free for ${n(free)} completed runs a week, with no limit for sponsors. Open source under
-          Apache-2.0.
+          Free for ${n(free)} completed runs per account each week, with no delay for sponsors. Open
+          source under Apache-2.0.
         </p>
       </div>
       <figure class="chart" aria-label="API requests in one hour with three agents waiting for CI">
@@ -72,8 +72,8 @@ export function homePage({ free, delayMinutes, login }: HomeSettings): Html {
       <div class="eyebrow">The fix</div>
       <h2>How it works</h2>
       <p>
-        GitHub sends each workflow run to the relay once. The relay forwards it to your daemon, and
-        every agent waiting on that commit wakes up.
+        GitHub sends each workflow run to the relay once. The relay forwards it to every subscribed
+        member with read access to the repository. Each member uses their own daemon.
       </p>
       <div class="flow">
         <div class="node">
@@ -127,12 +127,12 @@ conao3/gh-lookout f5c4255 <span class="g">success</span>
     <section class="section" id="set-up">
       <div class="eyebrow">Set up</div>
       <h2>Three steps</h2>
-      <p>Install the App, run the daemon where your agents run, and tell the relay where it is.</p>
+      <p>With the App installed, anyone with repository read access can subscribe.</p>
       <div class="steps">
         <div class="box">
           <div class="box-body">
             <div class="step-title"><span class="step-n">1</span>Install the GitHub App</div>
-            <p class="muted">Pick the repositories to watch. It reads Actions and metadata only.</p>
+            <p class="muted">Install it once for the repositories your team wants to watch.</p>
             <a class="btn" href="${INSTALL_URL}">${icon("github")}github.com/apps/gh-lookout</a>
           </div>
         </div>
@@ -147,9 +147,10 @@ conao3/gh-lookout f5c4255 <span class="g">success</span>
         </div>
         <div class="box">
           <div class="box-body">
-            <div class="step-title"><span class="step-n">3</span>Register its URL</div>
+            <div class="step-title"><span class="step-n">3</span>Connect and subscribe</div>
             <p class="muted">
-              Sign in with GitHub, enter <code>https://…/relay</code> and save the secret you get.
+              Sign in with GitHub, save your daemon URL and relay secret, and subscribe to an
+              installation.
             </p>
             ${
               login
@@ -173,9 +174,7 @@ conao3/gh-lookout f5c4255 <span class="g">success</span>
           <h3>Free</h3>
           <div class="price">$0</div>
           <ul>
-            <li>
-              ${icon("check")}<span>${n(free)} completed runs per installation each week</span>
-            </li>
+            <li>${icon("check")}<span>${n(free)} completed runs per account each week</span></li>
             <li>
               ${icon("check")}<span
                 >After that, deliveries arrive ${delayMinutes} minutes late until the week ends
@@ -224,15 +223,18 @@ conao3/gh-lookout f5c4255 <span class="g">success</span>
         <div>
           <h3>What counts as a run?</h3>
           <p>
-            One completed workflow run. A rerun counts again. Runs are counted per installation, so
-            each account or organization has its own ${n(free)}.
+            One completed workflow run. A rerun counts again. Your GitHub account shares one weekly
+            quota of ${n(free)} completed runs across all your subscriptions.
           </p>
         </div>
         <div>
           <h3>What does the relay keep?</h3>
           <p>
-            Your endpoint, a secret, this week's count, the last 50 deliveries and the ones waiting
-            to be sent. The App can read Actions and metadata only, never your code.
+            The relay keeps your endpoint, relay secret, weekly usage, the last 50 delivery records,
+            and waiting deliveries for up to 3 days. It keeps delivery IDs for 7 days to recognize
+            duplicates. It stores GitHub OAuth tokens and caches repository access for up to 24
+            hours to check private deliveries. Disconnecting clears your endpoint, tokens,
+            permissions cache and waiting deliveries.
           </p>
         </div>
         <div>
@@ -245,8 +247,8 @@ conao3/gh-lookout f5c4255 <span class="g">success</span>
         <div>
           <h3>Is the delay ever longer than ${delayMinutes} minutes?</h3>
           <p>
-            Only when your daemon is down. A delayed delivery is sent ${delayMinutes} minutes after
-            GitHub sent it, and retried like any other.
+            A delayed delivery waits ${delayMinutes} minutes. It can wait longer if your daemon is
+            down or the relay needs to verify your access to a private repository.
           </p>
         </div>
       </div>

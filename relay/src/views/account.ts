@@ -1,6 +1,6 @@
 import type { DeliveryRecord, Overview, Usage } from "../core.ts"
 import { type Html, INSTALL_URL, html, icon, layout } from "../html.ts"
-import type { SessionInstallation } from "../session.ts"
+import type { StoredInstallation } from "../github.ts"
 
 export interface Flash {
   tone: "ok" | "attention" | "bad"
@@ -8,9 +8,9 @@ export interface Flash {
 }
 
 export interface AccountEntry {
-  installation: SessionInstallation
-  overview: Overview
-  flash: Flash | null
+  installation: StoredInstallation
+  state: "active" | "suspended" | "deleted"
+  version: number | null
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -51,6 +51,8 @@ function resultCell(record: DeliveryRecord): Html {
         : html`<span class="label gray">sending</span>`
     case "retrying":
       return html`<span class="label bad">retrying, ${record.attempts} tries</span>`
+    case "cancelled":
+      return html`<span class="label gray">cancelled</span>`
     default:
       return html`<span class="label bad">dropped</span>`
   }
@@ -58,9 +60,7 @@ function resultCell(record: DeliveryRecord): Html {
 
 function recordsTable(records: DeliveryRecord[], delayMinutes: number): Html {
   if (records.length === 0) {
-    return html`<div class="empty">
-      No deliveries yet. They appear here when a workflow runs in a repository the App can see.
-    </div>`
+    return html`<div class="empty">Deliveries from your subscriptions will appear here.</div>`
   }
   return html`<div class="table-wrap">
     <table class="dt dl">
@@ -92,154 +92,127 @@ function recordsTable(records: DeliveryRecord[], delayMinutes: number): Html {
   </div>`
 }
 
-function hidden(installation: SessionInstallation): Html {
-  return html`<input type="hidden" name="installation" value="${installation.id}" />`
-}
-
-function registerForm(installation: SessionInstallation): Html {
+function daemonSection({ endpoint, queue }: Overview): Html {
   return html`<section class="sec">
-    <div class="subhead"><h3>Register your daemon</h3></div>
-    <form class="rows" method="post" action="/account/register">
-      ${hidden(installation)}
-      <div class="rowi">
+    <div class="subhead"><h3>Your daemon</h3></div>
+    <div class="rows">
+      <form class="rowi" method="post" action="/account/endpoint">
         <div>
-          <label class="b" for="endpoint-${installation.id}">Daemon endpoint</label>
-          <p>
-            The relay forwards this installation's workflow runs to your daemon's
-            <code>POST /relay</code>. HTTPS only; with Tailscale:
-            <code>tailscale funnel --https=10000 --bg http://127.0.0.1:8765</code>
-          </p>
+          <label class="b" for="endpoint">Endpoint</label>
+          <p>The HTTPS URL that receives signed <code>POST /relay</code> requests.</p>
         </div>
         <div class="ctrl">
           <input
-            id="endpoint-${installation.id}"
+            id="endpoint"
             class="mono"
-            name="endpoint"
             type="url"
+            name="endpoint"
             required
             pattern="https://.*"
+            maxlength="500"
             placeholder="https://machine.tailnet.ts.net:10000/relay"
             autocomplete="off"
-          /><button class="btn primary" type="submit">Register</button>
+            value="${endpoint}"
+          />
+          <button class="btn primary" type="submit">Save endpoint</button>
         </div>
-      </div>
-    </form>
+      </form>
+      ${
+        endpoint
+          ? html`<div class="rowi">
+              <div>
+                <b
+                  ><span class="dot ${queue.failing ? "bad" : "idle"}"></span
+                  >${queue.failing ? "Not answering" : "Delivery queue"}</b
+                >
+                <p>
+                  ${queue.size === 0 ? "No deliveries waiting." : `${n(queue.size)} waiting${queue.nextAt === null ? "" : `, next at ${utcTime(queue.nextAt)} UTC`}.`}
+                </p>
+              </div>
+              <div class="ctrl">
+                <form class="inline" method="post" action="/account/test">
+                  <button class="btn" type="submit">Send a test delivery</button>
+                </form>
+                <form class="inline" method="post" action="/account/retry">
+                  <button class="btn" type="submit" ${queue.failing ? "" : "disabled"}>
+                    Retry now
+                  </button>
+                </form>
+              </div>
+            </div>`
+          : ""
+      }
+    </div>
   </section>`
 }
 
-function daemonRow(installation: SessionInstallation, o: Overview): Html {
-  const failing = o.records.find((r) => r.result === "retrying")
-  const last = o.records.find((r) => r.result === "delivered")
-  if (failing) {
-    return html`<div class="rowi">
-      <div>
-        <b><span class="dot bad"></span>Not answering</b>
-        <p>
-          ${o.queue.size} ${o.queue.size === 1 ? "delivery is" : "deliveries are"}
-          waiting${o.queue.nextAt ? `; next try at ${utcTime(o.queue.nextAt).slice(-8, -3)} UTC` : ""}.
-          Deliveries older than 3 days are dropped.
-        </p>
-      </div>
-      <div class="ctrl">
-        <form class="inline" method="post" action="/account/retry">
-          ${hidden(installation)}<button class="btn" type="submit">Retry now</button>
-        </form>
-      </div>
-    </div>`
-  }
-  return html`<div class="rowi">
-    <div>
-      ${
-        last
-          ? html`<b><span class="dot"></span>Delivering</b>
-              <p>
-                Last delivery at ${utcTime(last.receivedAt).slice(0, -3)} UTC, with no retries
-                waiting.
-              </p>`
-          : html`<b><span class="dot idle"></span>Waiting for a run</b>
-              <p>Nothing was delivered yet. Send a test delivery to check the setup.</p>`
-      }
-    </div>
-    <div class="ctrl">
-      <form class="inline" method="post" action="/account/test">
-        ${hidden(installation)}<button class="btn" type="submit">Send a test delivery</button>
-      </form>
-    </div>
-  </div>`
-}
-
-function installationSection(entry: AccountEntry, delayMinutes: number): Html {
-  const { installation, overview: o, flash } = entry
-  const scope = installation.allRepositories ? "All repositories" : "Selected repositories"
-  const head = html`<div class="subhead">
-    <h3>${installation.account.login}</h3>
-    ${o.registration ? html`<span class="label ok">Active</span>` : html`<span class="label gray">Not registered</span>`}
-    <span class="spacer"></span><span class="small muted">${scope}</span>
-  </div>`
-  if (!o.registration) {
-    return html`<section class="sec">
-      ${head}${flash ? flashBox(flash) : ""}${registerForm(installation)}
-    </section>`
-  }
+function installationSection(entries: AccountEntry[], endpoint: string | null): Html {
   return html`<section class="sec">
-    ${head} ${flash ? flashBox(flash) : ""}
-    <div class="rows">
-      ${daemonRow(installation, o)}
-      <form class="rowi" method="post" action="/account/endpoint">
-        ${hidden(installation)}
-        <div>
-          <label class="b" for="endpoint-${installation.id}">Endpoint</label>
-          <p>
-            Where the relay sends signed <code>POST /relay</code> requests for
-            ${installation.account.login}.
-          </p>
-        </div>
-        <div class="ctrl">
-          <input
-            id="endpoint-${installation.id}"
-            class="mono"
-            type="url"
-            name="endpoint"
-            required
-            pattern="https://.*"
-            value="${o.registration.endpoint}"
-          /><button class="btn" type="submit">Save</button>
-        </div>
-      </form>
-    </div>
-    <div class="box records">
-      <div class="box-head">
-        Recent deliveries<span class="spacer"></span
-        ><span class="small muted">last ${o.records.length} of up to 50</span>
-      </div>
-      ${recordsTable(o.records, delayMinutes)}
-    </div>
-    <div class="unregister">
-      <form class="inline" method="post" action="/account/unregister">
-        ${hidden(installation)}<button class="btn danger" type="submit">
-          Unregister ${installation.account.login}
-        </button>
-      </form>
-      <span class="small muted"
-        >Stop forwarding and delete the queue and the records. Uninstalling the App does the
-        same.</span
-      >
-    </div>
+    <div class="subhead"><h3>Installations</h3></div>
+    ${
+      entries.length === 0
+        ? html`<div class="box">
+            <div class="box-body">
+              <p>
+                Your GitHub account has no accessible installations. If the App is already
+                installed, sign in again to update the list.
+              </p>
+              <div class="form-actions">
+                <a class="btn" href="${INSTALL_URL}">${icon("github")}Install the GitHub App</a>
+                <a class="btn" href="/signin">Sign in again</a>
+              </div>
+            </div>
+          </div>`
+        : html`<div class="rows">
+            ${entries.map(({ installation, state, version }) => {
+              const subscribed = version !== null
+              return html`<div class="rowi">
+                <div>
+                  <b>${installation.account.login}</b>
+                  <p>
+                    ${installation.allRepositories ? "All repositories" : "Selected repositories"}${state === "suspended" ? " (suspended)" : ""}
+                  </p>
+                </div>
+                <div class="ctrl">
+                  ${
+                    state === "deleted"
+                      ? html`<span class="label gray">Uninstalled</span>`
+                      : html`
+                          ${!endpoint && !subscribed ? html`<a href="#endpoint">Save an endpoint to subscribe</a>` : ""}
+                          <form
+                            class="inline"
+                            method="post"
+                            action="/account/${subscribed ? "unsubscribe" : "subscribe"}"
+                          >
+                            <input type="hidden" name="installation" value="${installation.id}" />
+                            <button
+                              class="btn"
+                              type="submit"
+                              ${subscribed || (endpoint && state === "active") ? "" : "disabled"}
+                            >
+                              ${subscribed ? "Unsubscribe" : "Subscribe"}
+                            </button>
+                          </form>
+                        `
+                  }
+                </div>
+              </div>`
+            })}
+          </div>`
+    }
   </section>`
 }
 
 export function accountPage(
   login: string,
   usage: Usage,
+  overview: Overview,
   entries: AccountEntry[],
   flash: Flash | null,
 ): Html {
-  if (entries.length === 0) {
-    return layout({ title: "Account | gh-lookout relay", login, body: noInstallation() })
-  }
   const delayMinutes = Math.round(usage.delaySeconds / 60)
   const over = usage.count > usage.free
-  const registered = entries.filter((e) => e.overview.registration).length
+  const subscribed = entries.filter((entry) => entry.version !== null).length
   const planLabel = usage.maintainer
     ? html`<span class="label sponsors">Maintainer</span>`
     : usage.sponsor
@@ -251,7 +224,7 @@ export function accountPage(
         <h1>${login}</h1>
         ${planLabel} <span class="spacer"></span
         ><span class="small muted"
-          >${registered} of ${entries.length} installations registered</span
+          >${subscribed} of ${entries.length} installations subscribed</span
         >
       </div>
     </div>
@@ -262,15 +235,40 @@ export function accountPage(
             ${icon("alert")}
             <div>
               <b>Deliveries are ${delayMinutes} minutes late until ${weekEnds(usage.week)}.</b>
-              Your installations passed ${n(usage.free)} completed runs this week.
+              Your account passed ${n(usage.free)} completed runs this week.
               <a href="https://github.com/sponsors/conao3">Sponsor conao3</a> to remove the delay.
+            </div>
+          </div>`
+        : ""
+    }
+    ${
+      overview.authFailed
+        ? html`<div class="flash attention" role="status">
+            ${icon("alert")}
+            <div>
+              <b>GitHub permissions need attention.</b> <a href="/signin">Sign in again</a> to
+              resume private deliveries.
+            </div>
+          </div>`
+        : ""
+    }
+    ${
+      overview.endpointConflict
+        ? html`<div class="flash attention" role="status">
+            ${icon("alert")}
+            <div>
+              <b>Delivery paused because your installations used different endpoints.</b> Choose an
+              endpoint below for all subscriptions. The saved endpoint is
+              <code>${overview.endpointConflict.existing}</code>.
+              ${overview.endpointConflict.account} used
+              <code>${overview.endpointConflict.incoming}</code>.
             </div>
           </div>`
         : ""
     }
     <div class="stats">
       <div class="stat">
-        <div class="k">This week, all your installations</div>
+        <div class="k">This week, all your subscriptions</div>
         <div class="hero-num num">
           ${n(usage.count)}<small>of ${n(usage.free)} completed runs</small>
         </div>
@@ -308,75 +306,72 @@ export function accountPage(
         <p class="sub">
           ${
             usage.hasSecret
-              ? "Every installation you register signs its deliveries with this one secret."
-              : "Made when you register your first installation."
+              ? "The relay signs all your deliveries with this secret."
+              : "Created when you save your endpoint."
           }
         </p>
       </div>
     </div>
-    ${entries.map((e) => installationSection(e, delayMinutes))}
-    ${
-      usage.hasSecret
-        ? html`<section class="sec">
-            <div class="subhead danger"><h3>Danger zone</h3></div>
-            <div class="rows dz">
-              <div class="rowi">
-                <div>
-                  <b>Rotate the secret</b>
-                  <p>
-                    The old secret stops working at once for all your installations. Save the new
-                    one on your daemon.
-                  </p>
-                </div>
-                <div class="ctrl">
-                  <form class="inline" method="post" action="/account/rotate">
-                    <button class="btn danger" type="submit">Rotate secret</button>
-                  </form>
-                </div>
-              </div>
-            </div>
-          </section>`
-        : ""
-    }
-  </div>`
-  return layout({ title: "Account | gh-lookout relay", login, body })
-}
-
-function noInstallation(): Html {
-  return html`<div class="wrap">
-    <div class="errors">
-      <div class="box">
-        <div class="box-body">
-          <h1>Install the App first</h1>
-          <p class="muted">
-            Your account has no installation of the gh-lookout GitHub App. Install it, choose
-            repositories, and sign in again.
-          </p>
-          <a class="btn primary" href="${INSTALL_URL}">${icon("github")}Install the GitHub App</a>
+    ${daemonSection(overview)} ${installationSection(entries, overview.endpoint)}
+    <section class="sec">
+      <div class="subhead">
+        <h3>Recent deliveries</h3>
+        <span class="small muted">Last ${overview.records.length} of up to 50</span>
+      </div>
+      <div class="box">${recordsTable(overview.records, delayMinutes)}</div>
+    </section>
+    <section class="sec">
+      <div class="subhead danger"><h3>Danger zone</h3></div>
+      <div class="rows dz">
+        <div class="rowi">
+          <div>
+            <b>Rotate the secret</b>
+            <p>Save the new secret on your daemon to resume deliveries.</p>
+          </div>
+          <div class="ctrl">
+            <form class="inline" method="post" action="/account/rotate">
+              <button class="btn danger" type="submit" ${usage.hasSecret ? "" : "disabled"}>
+                Rotate secret
+              </button>
+            </form>
+          </div>
+        </div>
+        <div class="rowi">
+          <div>
+            <b>Disconnect your daemon</b>
+            <p>
+              Remove your endpoint, subscriptions and GitHub authorization from the relay and cancel
+              waiting deliveries.
+            </p>
+          </div>
+          <div class="ctrl">
+            <form class="inline" method="post" action="/account/disconnect">
+              <button class="btn danger" type="submit">Disconnect daemon</button>
+            </form>
+          </div>
         </div>
       </div>
-    </div>
+    </section>
   </div>`
+  return layout({ title: "Account | gh-lookout relay", login, body })
 }
 
 export function secretPage(
   login: string,
   secret: string,
-  registered: { installation: number; account: string; endpoint: string } | null,
+  endpoint: string | null,
+  rotated: boolean,
 ): Html {
   const body = html`<div class="wrap">
     <div class="narrow">
       ${flashBox({
         tone: "ok",
-        text: registered
-          ? `Deliveries for ${registered.account} now go to ${registered.endpoint}.`
-          : "Your relay secret was replaced. The old one no longer works for any of your installations.",
+        text: rotated
+          ? "Your relay secret was replaced."
+          : `Your daemon endpoint was saved as ${endpoint}.`,
       })}
       <h1>Save the relay secret</h1>
-      <p>
-        It is shown only once. Every installation you register signs its deliveries with it, so your
-        daemon needs only this one secret.
-      </p>
+      <p>The relay shows this secret once and uses it to sign all deliveries to your daemon.</p>
       <div class="field">
         <label for="secret">Secret</label>
         <div class="copy-row">
@@ -405,13 +400,9 @@ EOF
       </div>
       <div class="form-actions">
         ${
-          registered
+          endpoint
             ? html`<form class="inline" method="post" action="/account/test">
-                <input
-                  type="hidden"
-                  name="installation"
-                  value="${registered.installation}"
-                /><button class="btn primary" type="submit">Send a test delivery</button>
+                <button class="btn primary" type="submit">Send a test delivery</button>
               </form>`
             : ""
         }

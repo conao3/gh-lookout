@@ -65,6 +65,7 @@ code, .code { font-family: var(--mono); font-size: 0.75rem; background: var(--bg
 .btn { height: 32px; padding: 0 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg-muted); color: var(--fg);
   font: inherit; font-weight: 500; display: inline-flex; align-items: center; justify-content: center; gap: 8px; white-space: nowrap; cursor: pointer; }
 .btn:hover { text-decoration: none; filter: brightness(0.97); }
+.btn:disabled { cursor: default; opacity: 0.6; }
 .btn.lg { height: 40px; padding: 0 16px; font-size: 1rem; }
 .btn.primary { background: var(--success-btn); border-color: rgba(31,35,40,.15); color: #ffffff; }
 .btn.dark { background: var(--emphasis); border-color: var(--emphasis); color: var(--on-emphasis); }
@@ -168,8 +169,6 @@ form.inline { display: inline; margin: 0; }
 .footer a { color: var(--fg-muted); }
 main { padding-bottom: 64px; }
 
-.top-flash { margin-top: 24px; }
-.installation + .installation { border-top: 1px solid var(--border); margin-top: 16px; }
 .ph { padding: 40px 0 24px; border-bottom: 1px solid var(--border); margin: 0 0 32px; }
 .inst { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .inst h1, .inst .h1 { font-size: 2rem; margin: 0; }
@@ -214,8 +213,6 @@ table.dt .r { text-align: right; }
 .dl .s { font-family: var(--mono); font-size: 0.75rem; color: var(--fg-muted); margin-top: 2px; display: flex; gap: 12px; }
 .dl .time { color: var(--fg-muted); font-size: 0.75rem; }
 .empty { padding: 24px 16px; color: var(--fg-muted); text-align: center; }
-.records { margin-top: 16px; }
-.unregister { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 16px; }
 
 .narrow { max-width: 640px; margin: 48px auto 0; }
 .narrow h1 { font-size: 1.5rem; margin: 0 0 8px; }

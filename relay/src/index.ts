@@ -3,30 +3,46 @@ import * as z from "zod"
 import { SCRIPT, STYLE } from "./assets.ts"
 import {
   InstallationCore,
-  type Overview,
+  type LegacyMigration,
   type SendResult,
   type Settings,
   SponsorsCore,
   type Store,
-  type Usage,
+  type TransactionalStore,
   UserCore,
 } from "./core.ts"
-import { appJwt, installationToken, isSponsoredBy } from "./github.ts"
+import {
+  type OAuthTokens,
+  type StoredInstallation,
+  appJwt,
+  exchangeCode,
+  getUser,
+  getWorkflowRepository,
+  installationToken,
+  isSponsoredBy,
+  listInstallationRepositoriesPage,
+  listUserInstallations,
+  refreshUserToken,
+} from "./github.ts"
 import { INSTALL_URL, asset, html, htmlResponse, icon } from "./html.ts"
 import {
   type Account,
-  type PingResult,
-  type Plan,
-  type RunRecord,
+  type ParsedWorkflowRun,
+  AccountSchema,
+  AuthorizationEvent,
+  InstallationEvent,
+  InstallationRepositoriesEvent,
+  parseJson,
   parseWorkflowRun,
   pingMessage,
   verify,
 } from "./lib.ts"
 import {
   type Session,
-  type SessionInstallation,
   SESSION_SECONDS,
   clearCookie,
+  cookieValue,
+  readLegacyInstallations,
   readCookieSession,
   sameOrigin,
   sessionCookie,
@@ -40,21 +56,9 @@ import {
 } from "./views/account.ts"
 import { homePage } from "./views/home.ts"
 
-const AccountSchema = z.object({ id: z.number(), login: z.string() })
-const InstallationEvent = z.object({
-  action: z.string(),
-  installation: z.object({ id: z.number() }),
-})
 const SponsorshipEvent = z.object({
   action: z.string(),
   sponsorship: z.object({ sponsor: AccountSchema }),
-})
-const TokenResponse = z.object({ access_token: z.string() })
-const UserResponse = z.object({ id: z.number(), login: z.string() })
-const InstallationList = z.object({
-  installations: z.array(
-    z.object({ id: z.number(), account: AccountSchema, repository_selection: z.string() }),
-  ),
 })
 
 const STATE_COOKIE = "lookout_oauth_state"
@@ -76,7 +80,7 @@ export interface Env {
   SESSION_SECRET: string
 }
 
-function store(storage: DurableObjectStorage): Store {
+function store(storage: DurableObjectTransaction | DurableObjectStorage): Store {
   return {
     get: (key) => storage.get(key),
     put: (key, value) => storage.put(key, value),
@@ -84,6 +88,14 @@ function store(storage: DurableObjectStorage): Store {
     list: (options) => storage.list(options),
     getAlarm: () => storage.getAlarm(),
     setAlarm: (at) => storage.setAlarm(at),
+    deleteAlarm: () => storage.deleteAlarm(),
+  }
+}
+
+function transactionalStore(storage: DurableObjectStorage): TransactionalStore {
+  return {
+    ...store(storage),
+    transaction: (action) => storage.transaction((txn) => action(store(txn))),
   }
 }
 
@@ -97,6 +109,7 @@ async function send(
       method: "POST",
       headers,
       body,
+      redirect: "manual",
       signal: AbortSignal.timeout(10_000),
     })
     return { status: response.status, body: (await response.text()).slice(0, 1000) }
@@ -114,80 +127,141 @@ function settings(env: Env): Settings {
   }
 }
 
-function user(env: Env, account: Account): DurableObjectStub<User> {
-  return env.USERS.get(env.USERS.idFromName(String(account.id)))
+function user(env: Env, id: number): DurableObjectStub<User> {
+  return env.USERS.get(env.USERS.idFromName(String(id)))
 }
 
 export class User extends DurableObject<Env> {
-  private core(): UserCore {
-    return new UserCore(store(this.ctx.storage), settings(this.env), (account) =>
+  private core = new UserCore(transactionalStore(this.ctx.storage), settings(this.env), {
+    send,
+    isSponsor: (account) =>
       this.env.SPONSORS.get(this.env.SPONSORS.idFromName("global")).isSponsor(account),
-    )
+    refreshToken: (token) => refreshUserToken(this.env.CLIENT_ID, this.env.CLIENT_SECRET, token),
+    repositoriesPage: listInstallationRepositoriesPage,
+    legacyRepository: getWorkflowRepository,
+    unsubscribe: (id, account, version) =>
+      installation(this.env, id).unsubscribe(account.id, version),
+  })
+
+  setEndpoint(account: Account, endpoint: string) {
+    return this.core.setEndpoint(account, endpoint, Date.now())
   }
 
-  ensureSecret(account: Account): Promise<{ secret: string; created: boolean }> {
-    return this.core().ensureSecret(account)
+  rotate(account: Account) {
+    return this.core.rotate(account)
   }
 
-  rotate(account: Account): Promise<string> {
-    return this.core().rotate(account)
+  usage(account: Account) {
+    return this.core.usage(account, Date.now())
   }
 
-  secret(): Promise<string | null> {
-    return this.core().secret()
+  overview() {
+    return this.core.overview(Date.now())
   }
 
-  decide(run: RunRecord, now: number): Promise<Plan & { noticeText: string | null }> {
-    return this.core().decide(run, now)
+  signIn(account: Account, tokens: OAuthTokens, installations: StoredInstallation[]) {
+    return this.core.signIn(account, tokens, installations, Date.now())
   }
 
-  usage(account: Account): Promise<Usage> {
-    return this.core().usage(account, Date.now())
+  installations() {
+    return this.core.installations()
+  }
+
+  activateSubscription(id: number, version: number, now: number) {
+    return this.core.activateSubscription(id, version, now)
+  }
+
+  revokeInstallation(id: number, version: number) {
+    return this.core.revokeInstallation(id, version)
+  }
+
+  installationChanged(...args: Parameters<UserCore["installationChanged"]>) {
+    return this.core.installationChanged(...args)
+  }
+
+  revokeAuthorization() {
+    return this.core.revokeAuthorization()
+  }
+
+  acceptFromInstallation(
+    delivery: string,
+    parsed: ParsedWorkflowRun,
+    version: number,
+    now: number,
+  ) {
+    return this.core.acceptFromInstallation(delivery, parsed, version, now)
+  }
+
+  migrateFromLegacy(data: LegacyMigration, now: number) {
+    return this.core.migrateFromLegacy(data, now)
+  }
+
+  retryNow() {
+    return this.core.retryNow(Date.now())
+  }
+
+  ping() {
+    return this.core.ping()
+  }
+
+  disconnect() {
+    return this.core.disconnect(Date.now())
+  }
+
+  override alarm() {
+    return this.core.drain(Date.now(), Date.now)
   }
 }
 
 export class Installation extends DurableObject<Env> {
-  private core(): InstallationCore {
-    return new InstallationCore(
-      store(this.ctx.storage),
-      (account) => {
-        const stub = user(this.env, account)
-        return { decide: (run, now) => stub.decide(run, now), secret: () => stub.secret() }
-      },
-      send,
-    )
+  private core = new InstallationCore(
+    transactionalStore(this.ctx.storage),
+    Number(this.ctx.id.name),
+    (id) => user(this.env, id),
+  )
+
+  ensureMigrated() {
+    return this.core.ensureMigrated(Date.now())
   }
 
-  accept(delivery: string, run: RunRecord): Promise<boolean> {
-    return this.core().accept(delivery, run, Date.now())
+  subscribe(owner: Account, account: Account) {
+    return this.core.subscribe(owner, account, Date.now())
   }
 
-  register(endpoint: string, owner: Account, account: Account): Promise<void> {
-    return this.core().register(endpoint, owner, account, Date.now())
+  unsubscribe(userId: number, version?: number) {
+    return this.core.unsubscribe(userId, Date.now(), version)
   }
 
-  setEndpoint(endpoint: string): Promise<boolean> {
-    return this.core().setEndpoint(endpoint)
+  isSubscribed(userId: number) {
+    return this.core.isSubscribed(userId, Date.now())
   }
 
-  retryNow(): Promise<number> {
-    return this.core().retryNow(Date.now())
+  enqueueFanout(delivery: string, parsed: ParsedWorkflowRun) {
+    return this.core.enqueueFanout(delivery, parsed, Date.now())
   }
 
-  ping(): Promise<PingResult> {
-    return this.core().ping()
+  suspend() {
+    return this.core.suspend(Date.now())
   }
 
-  overview(): Promise<Overview> {
-    return this.core().overview()
+  unsuspend() {
+    return this.core.unsuspend(Date.now())
   }
 
-  unregister(): Promise<void> {
-    return this.core().unregister()
+  deleteInstallation() {
+    return this.core.deleteInstallation(Date.now())
   }
 
-  override async alarm(): Promise<void> {
-    await this.core().drain(Date.now())
+  removeRepositories(repoIds: number[]) {
+    return this.core.removeRepositories(repoIds, Date.now())
+  }
+
+  addRepositories(repoIds: number[]) {
+    return this.core.addRepositories(repoIds, Date.now())
+  }
+
+  override alarm() {
+    return this.core.drainFanout(Date.now())
   }
 }
 
@@ -219,15 +293,36 @@ async function githubWebhook(request: Request, env: Env): Promise<Response> {
     return new Response("bad signature", { status: 401 })
   }
   const event = request.headers.get("X-GitHub-Event")
-  const delivery = request.headers.get("X-GitHub-Delivery") ?? crypto.randomUUID()
   if (event === "workflow_run") {
     const parsed = parseWorkflowRun(body)
-    if (parsed) await installation(env, parsed.installation).accept(delivery, parsed.run)
+    const delivery = request.headers.get("X-GitHub-Delivery")
+    if (parsed && delivery)
+      await installation(env, parsed.installation).enqueueFanout(delivery, parsed)
   } else if (event === "installation") {
-    const payload = InstallationEvent.safeParse(JSON.parse(body))
-    if (payload.success && payload.data.action === "deleted") {
-      await installation(env, payload.data.installation.id).unregister()
+    const payload = InstallationEvent.safeParse(parseJson(body))
+    if (payload.success) {
+      const {
+        action,
+        installation: { id },
+      } = payload.data
+      const stub = installation(env, id)
+      if (action === "deleted") await stub.deleteInstallation()
+      else if (action === "suspend") await stub.suspend()
+      else await stub.unsuspend()
     }
+  } else if (event === "installation_repositories") {
+    const payload = InstallationRepositoriesEvent.safeParse(parseJson(body))
+    if (payload.success) {
+      const stub = installation(env, payload.data.installation.id)
+      if (payload.data.action === "removed") {
+        await stub.removeRepositories(payload.data.repositories_removed.map((repo) => repo.id))
+      } else {
+        await stub.addRepositories(payload.data.repositories_added.map((repo) => repo.id))
+      }
+    }
+  } else if (event === "github_app_authorization") {
+    const payload = AuthorizationEvent.safeParse(parseJson(body))
+    if (payload.success) await user(env, payload.data.sender.id).revokeAuthorization()
   }
   return new Response(null, { status: 202 })
 }
@@ -239,7 +334,7 @@ async function sponsorsWebhook(request: Request, env: Env): Promise<Response> {
   ) {
     return new Response("bad signature", { status: 401 })
   }
-  const payload = SponsorshipEvent.safeParse(JSON.parse(body))
+  const payload = SponsorshipEvent.safeParse(parseJson(body))
   if (payload.success) {
     const { sponsor } = payload.data.sponsorship
     await env.SPONSORS.get(env.SPONSORS.idFromName("global")).record(
@@ -256,14 +351,6 @@ function redirect(location: string, cookies: string[] = []): Response {
   return new Response(null, { status: 303, headers })
 }
 
-function readCookie(request: Request, name: string): string | null {
-  for (const part of (request.headers.get("Cookie") ?? "").split(";")) {
-    const [key, ...rest] = part.trim().split("=")
-    if (key === name) return rest.join("=")
-  }
-  return null
-}
-
 function signIn(env: Env): Response {
   const state = crypto.randomUUID()
   const url = new URL("https://github.com/login/oauth/authorize")
@@ -275,108 +362,101 @@ function signIn(env: Env): Response {
   ])
 }
 
-const githubHeaders = (token: string) => ({
-  Authorization: `Bearer ${token}`,
-  Accept: "application/vnd.github+json",
-  "User-Agent": "gh-lookout-relay",
-})
-
 async function callback(request: Request, env: Env): Promise<Response> {
   const params = new URL(request.url).searchParams
   const code = params.get("code")
-  if (!code) return signIn(env)
-  const fromInstall = params.has("setup_action")
-  if (
-    !fromInstall &&
-    (!params.get("state") || params.get("state") !== readCookie(request, STATE_COOKIE))
-  ) {
-    return signIn(env)
+  const state = params.get("state")
+  if (!code || !state || state !== cookieValue(request, STATE_COOKIE)) return redirect("/signin")
+  let tokens: OAuthTokens
+  try {
+    tokens = await exchangeCode(env.CLIENT_ID, env.CLIENT_SECRET, code)
+  } catch {
+    return signInError("GitHub did not return a token. Try again.", 400)
   }
-  const tokenResponse = await fetch("https://github.com/login/oauth/access_token", {
-    method: "POST",
-    headers: { Accept: "application/json", "Content-Type": "application/json" },
-    body: JSON.stringify({ client_id: env.CLIENT_ID, client_secret: env.CLIENT_SECRET, code }),
-  })
-  const tokenResult = TokenResponse.safeParse(await tokenResponse.json())
-  if (!tokenResult.success) {
-    return htmlResponse(
-      errorPage(
-        null,
-        "Sign-in failed",
-        "GitHub did not return a token. Try again.",
-        html`<a class="btn dark" href="/signin">${icon("github")}Sign in with GitHub</a>`,
-      ),
-      400,
-    )
+  let account: Account
+  let installations: StoredInstallation[]
+  try {
+    ;[account, installations] = await Promise.all([
+      getUser(tokens.accessToken),
+      listUserInstallations(tokens.accessToken),
+    ])
+  } catch {
+    return signInError("GitHub did not answer as expected. Try again.", 502)
   }
-  const token = tokenResult.data.access_token
-  const [user, list] = await Promise.all([
-    fetch("https://api.github.com/user", { headers: githubHeaders(token) }).then((r) => r.json()),
-    fetch("https://api.github.com/user/installations?per_page=100", {
-      headers: githubHeaders(token),
-    }).then((r) => r.json()),
-  ])
-  const userResult = UserResponse.safeParse(user)
-  const listResult = InstallationList.safeParse(list)
-  if (!userResult.success || !listResult.success) {
-    return htmlResponse(
-      errorPage(
-        null,
-        "Sign-in failed",
-        "GitHub did not answer as expected. Try again.",
-        html`<a class="btn dark" href="/signin">${icon("github")}Sign in with GitHub</a>`,
-      ),
-      502,
-    )
-  }
-  const session: Session = {
-    login: userResult.data.login,
-    userId: userResult.data.id,
-    installations: listResult.data.installations.map((i) => ({
-      id: i.id,
-      account: { id: i.account.id, login: i.account.login },
-      allRepositories: i.repository_selection === "all",
-    })),
-    exp: Date.now() + SESSION_SECONDS * 1000,
-  }
+  await user(env, account.id).signIn(account, tokens, installations)
   return redirect("/account", [
-    await sessionCookie(env.SESSION_SECRET, session),
+    await sessionCookie(env.SESSION_SECRET, {
+      login: account.login,
+      userId: account.id,
+      exp: Date.now() + SESSION_SECONDS * 1000,
+    }),
     `${STATE_COOKIE}=; Path=/callback; HttpOnly; Secure; SameSite=Lax; Max-Age=0`,
   ])
 }
 
-const DONE: Record<string, Flash> = {
-  endpoint: { tone: "ok", text: "The endpoint was saved. The secret did not change." },
-  registered: {
-    tone: "ok",
-    text: "Registered. Deliveries are signed with your existing relay secret, so the daemon needs no change.",
-  },
-  retry: { tone: "ok", text: "The waiting deliveries are being sent now." },
-  "retry-none": { tone: "ok", text: "No delivery was waiting for a retry." },
-  unregistered: {
-    tone: "ok",
-    text: "The installation was unregistered. The relay no longer forwards its runs.",
-  },
+function signInError(message: string, status: number): Response {
+  return htmlResponse(
+    errorPage(
+      null,
+      "Sign-in failed",
+      message,
+      html`<a class="btn dark" href="/signin">${icon("github")}Sign in with GitHub</a>`,
+    ),
+    status,
+  )
+}
+
+const DONE = new Map<string, Flash>([
+  ["endpoint", { tone: "ok", text: "The endpoint was saved." }],
+  [
+    "subscribed",
+    { tone: "ok", text: "Subscribed. Runs from this installation will go to your daemon." },
+  ],
+  [
+    "unsubscribed",
+    { tone: "ok", text: "Unsubscribed. Waiting deliveries for this installation were cancelled." },
+  ],
+  ["retry", { tone: "ok", text: "Failed deliveries are being retried now." }],
+  ["retry-none", { tone: "ok", text: "No delivery was waiting for a retry." }],
+  [
+    "disconnected",
+    { tone: "ok", text: "Your daemon was disconnected and its subscriptions were removed." },
+  ],
+])
+
+async function accessibleInstallations(env: Env, session: Session, request: Request) {
+  return (
+    (await user(env, session.userId).installations()) ??
+    (await readLegacyInstallations(request, env.SESSION_SECRET, Date.now()))
+  )
+}
+
+async function migrateInstallations(env: Env, entries: StoredInstallation[]): Promise<void> {
+  await Promise.all(entries.map(({ id }) => installation(env, id).ensureMigrated()))
 }
 
 async function accountView(
   env: Env,
   session: Session,
-  flashFor: { installation: number | null; flash: Flash } | null,
+  request: Request,
+  flash: Flash | null,
 ): Promise<Response> {
-  const owner = ownerOf(session)
-  const [usage, entries] = await Promise.all([
-    user(env, owner).usage(owner),
+  const entries = await accessibleInstallations(env, session, request)
+  await migrateInstallations(env, entries)
+  const stub = user(env, session.userId)
+  const [usage, overview, rows] = await Promise.all([
+    stub.usage(ownerOf(session)),
+    stub.overview(),
     Promise.all(
-      session.installations.map(async (i): Promise<AccountEntry> => ({
-        installation: i,
-        overview: await installation(env, i.id).overview(),
-        flash: flashFor && flashFor.installation === i.id ? flashFor.flash : null,
+      entries.map(async (entry): Promise<AccountEntry> => ({
+        installation: entry,
+        ...(await installation(env, entry.id).isSubscribed(session.userId)),
       })),
     ),
   ])
-  const pageFlash = flashFor && flashFor.installation === null ? flashFor.flash : null
-  return htmlResponse(accountPage(session.login, usage, entries, pageFlash))
+  return htmlResponse(accountPage(session.login, usage, overview, rows, flash), 200, {
+    "Cache-Control": "no-store",
+  })
 }
 
 function ownerOf(session: Session): Account {
@@ -413,29 +493,8 @@ async function accountAction(request: Request, env: Env, action: string): Promis
     return typeof value === "string" ? value.trim() : ""
   }
   const owner = ownerOf(session)
-  if (action === "rotate") {
-    const secret = await user(env, owner).rotate(owner)
-    return htmlResponse(secretPage(session.login, secret, null), 200, {
-      "Cache-Control": "no-store",
-    })
-  }
-  const chosen: SessionInstallation | undefined = session.installations.find(
-    (i) => String(i.id) === field("installation"),
-  )
-  if (!chosen) {
-    return htmlResponse(
-      errorPage(
-        session.login,
-        "That installation is not yours",
-        "You can manage only the installations your GitHub account can see. If you just installed the App, sign in again.",
-        html`<a class="btn" href="/account">Back to my account</a>`,
-      ),
-      403,
-    )
-  }
-  const stub = installation(env, chosen.id)
+  const stub = user(env, owner.id)
   switch (action) {
-    case "register":
     case "endpoint": {
       const endpoint = endpointOf(field("endpoint"))
       if (!endpoint) {
@@ -443,40 +502,58 @@ async function accountAction(request: Request, env: Env, action: string): Promis
           errorPage(
             session.login,
             "The endpoint must use https",
-            "Enter the full https URL of your daemon, ending in /relay.",
+            "Enter the full HTTPS URL of your daemon, ending in /relay.",
             html`<a class="btn" href="/account">Back to my account</a>`,
           ),
           400,
         )
       }
-      if (action === "endpoint" && (await stub.setEndpoint(endpoint))) {
-        return redirect(`/account?i=${chosen.id}&done=endpoint`)
-      }
-      await stub.register(endpoint, owner, chosen.account)
-      const { secret, created } = await user(env, owner).ensureSecret(owner)
-      if (!created) return redirect(`/account?i=${chosen.id}&done=registered`)
-      return htmlResponse(
-        secretPage(session.login, secret, {
-          installation: chosen.id,
-          account: chosen.account.login,
-          endpoint,
-        }),
-        200,
-        { "Cache-Control": "no-store" },
-      )
+      const { secret, created } = await stub.setEndpoint(owner, endpoint)
+      if (!created) return redirect("/account?done=endpoint")
+      return htmlResponse(secretPage(session.login, secret, endpoint, false), 200, {
+        "Cache-Control": "no-store",
+      })
     }
     case "test":
-      return accountView(env, session, {
-        installation: chosen.id,
-        flash: pingMessage(await stub.ping()),
-      })
+      return accountView(env, session, request, pingMessage(await stub.ping()))
     case "retry":
-      return redirect(
-        `/account?i=${chosen.id}&done=${(await stub.retryNow()) > 0 ? "retry" : "retry-none"}`,
-      )
-    case "unregister":
-      await stub.unregister()
-      return redirect(`/account?i=${chosen.id}&done=unregistered`)
+      return redirect(`/account?done=${(await stub.retryNow()) > 0 ? "retry" : "retry-none"}`)
+    case "rotate": {
+      const { secret, endpoint } = await stub.rotate(owner)
+      return htmlResponse(secretPage(session.login, secret, endpoint, true), 200, {
+        "Cache-Control": "no-store",
+      })
+    }
+    case "disconnect":
+      await stub.disconnect()
+      return redirect("/account?done=disconnected")
+    case "subscribe":
+    case "unsubscribe": {
+      const entries = await accessibleInstallations(env, session, request)
+      const chosen = entries.find((entry) => String(entry.id) === field("installation"))
+      if (!chosen) {
+        return htmlResponse(
+          errorPage(
+            session.login,
+            "Installation unavailable",
+            "Choose an installation your GitHub account can access. Sign in again if you just installed the App.",
+            html`<a class="btn" href="/account">Back to my account</a>`,
+          ),
+          403,
+        )
+      }
+      const selected = installation(env, chosen.id)
+      if (action === "unsubscribe") {
+        await selected.unsubscribe(owner.id)
+        return redirect("/account?done=unsubscribed")
+      }
+      if ((await selected.subscribe(owner, chosen.account)) !== null)
+        return redirect("/account?done=subscribed")
+      return accountView(env, session, request, {
+        tone: "attention",
+        text: "To subscribe, save your daemon endpoint and check that the installation is active. Sign in again to update your GitHub access.",
+      })
+    }
     default:
       return new Response("not found", { status: 404 })
   }
@@ -517,12 +594,11 @@ export default {
     }
     if (path === "/account") {
       if (!session) return signIn(env)
-      const id = Number(url.searchParams.get("i"))
-      const done = DONE[url.searchParams.get("done") ?? ""]
       return accountView(
         env,
         session,
-        done ? { installation: Number.isFinite(id) && id > 0 ? id : null, flash: done } : null,
+        request,
+        DONE.get(url.searchParams.get("done") ?? "") ?? null,
       )
     }
     return htmlResponse(
