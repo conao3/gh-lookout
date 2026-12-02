@@ -31,6 +31,8 @@ gh-lookout lets GitHub tell you instead. One daemon (`gh lookout serve`) receive
 
 The daemon calls the GitHub API only when it starts: it fetches the workflow runs that finished while it was stopped.
 
+The `gh-` prefix makes it a GitHub CLI extension, and `lookout` names the watcher that receives webhooks once and wakes waiting agents, so commands read as `gh lookout serve` and `gh lookout wait`.
+
 ## Install
 
 gh-lookout is a [GitHub CLI](https://cli.github.com/) extension.
