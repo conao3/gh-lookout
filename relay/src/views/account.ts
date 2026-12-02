@@ -252,20 +252,6 @@ export function accountPage(
           </div>`
         : ""
     }
-    ${
-      overview.endpointConflict
-        ? html`<div class="flash attention" role="status">
-            ${icon("alert")}
-            <div>
-              <b>Delivery paused because your installations used different endpoints.</b> Choose an
-              endpoint below for all subscriptions. The saved endpoint is
-              <code>${overview.endpointConflict.existing}</code>.
-              ${overview.endpointConflict.account} used
-              <code>${overview.endpointConflict.incoming}</code>.
-            </div>
-          </div>`
-        : ""
-    }
     <div class="stats">
       <div class="stat">
         <div class="k">This week, all your subscriptions</div>

@@ -35,13 +35,6 @@ export interface TransactionalStore extends Store {
   transaction<T>(action: (store: Store) => Promise<T>): Promise<T>
 }
 
-export interface Registration {
-  endpoint: string
-  owner: Account
-  account: Account
-  registeredAt: number
-}
-
 export type SendResult = { status: number; body: string } | { error: string }
 
 export type Send = (
@@ -52,7 +45,7 @@ export type Send = (
 
 export type DeliveryResult = "queued" | "delivered" | "retrying" | "dropped" | "cancelled"
 
-interface LegacyRecord {
+export interface DeliveryRecord extends Provenance {
   delivery: string
   receivedAt: number
   repo: string
@@ -66,20 +59,6 @@ interface LegacyRecord {
   httpStatus: number | null
 }
 
-export interface LegacyQueue {
-  delivery: RelayDelivery
-  attempts: number
-  firstAt: number
-  record: string
-}
-
-export interface LegacyMigration extends Registration {
-  installationId: number
-  subVersion: number
-  legacyQueue: [string, LegacyQueue][]
-  legacyRecords: LegacyRecord[]
-}
-
 interface Provenance {
   installationId: number
   repoId: number | null
@@ -87,8 +66,6 @@ interface Provenance {
   accountId: number
   subVersion: number
 }
-
-export interface DeliveryRecord extends LegacyRecord, Provenance {}
 
 interface UserQueued extends RelayDelivery, Provenance {
   attempts: number
@@ -98,13 +75,6 @@ interface UserQueued extends RelayDelivery, Provenance {
   heldForAuth: boolean
   heldForSync: boolean
   notBefore: number
-  legacyPublicChecked?: boolean
-}
-
-interface EndpointConflict {
-  existing: string
-  incoming: string
-  account: string
 }
 
 interface Access {
@@ -137,11 +107,6 @@ interface UserServices {
     page: number,
     now: number,
   ) => Promise<RepositoryPage>
-  legacyRepository: (
-    run: RunRecord,
-    token: string | null,
-    now: number,
-  ) => Promise<{ repoId: number; isPrivate: boolean } | null>
   unsubscribe: (installationId: number, account: Account, version: number) => Promise<void>
 }
 
@@ -164,13 +129,12 @@ export interface Usage {
 
 export interface Overview {
   endpoint: string | null
-  endpointConflict: EndpointConflict | null
   authFailed: boolean
   queue: { size: number; nextAt: number | null; failing: boolean }
   records: DeliveryRecord[]
 }
 
-export const RECORD_LIMIT = 50
+const RECORD_LIMIT = 50
 const DAY = 86_400_000
 const MAX_WAIT = 3 * DAY
 const SEEN_TTL = 7 * DAY
@@ -248,12 +212,10 @@ export class UserCore {
   async setEndpoint(
     account: Account,
     endpoint: string,
-    now: number,
   ): Promise<{ secret: string; created: boolean }> {
     return this.store.transaction(async (store) => {
       await store.put("account", account)
       await store.put("endpoint", endpoint)
-      if (await store.delete("endpointConflict")) await this.wakeHeld(store, now)
       const existing = await store.get<string>("secret")
       if (existing) return { secret: existing, created: false }
       const secret = newSecret()
@@ -292,8 +254,8 @@ export class UserCore {
     })
   }
 
-  async installations(): Promise<StoredInstallation[] | null> {
-    return (await this.store.get<StoredInstallation[]>("installations")) ?? null
+  async installations(): Promise<StoredInstallation[]> {
+    return (await this.store.get<StoredInstallation[]>("installations")) ?? []
   }
 
   async activateSubscription(
@@ -395,9 +357,7 @@ export class UserCore {
 
   async disconnect(now: number): Promise<void> {
     await this.store.transaction(async (store) => {
-      await store.put("disconnectedAt", now)
       await store.delete("endpoint")
-      await store.delete("endpointConflict")
       await store.delete("authFailed")
       await this.clearAuthorization(store)
       for (const [key, version] of await store.list<number>({ prefix: "sub_ver:" })) {
@@ -441,76 +401,16 @@ export class UserCore {
     }
   }
 
-  async migrateFromLegacy(data: LegacyMigration, now: number): Promise<boolean> {
-    return this.store.transaction(async (store) => {
-      const { installationId, subVersion, endpoint, owner, account, legacyQueue, legacyRecords } =
-        data
-      if (((await store.get<number>("disconnectedAt")) ?? -Infinity) >= data.registeredAt)
-        return false
-      const migrated = `m:${installationId}`
-      if (await store.get<boolean>(migrated)) return true
-      if (!(await store.get<Account>("account"))) await store.put("account", owner)
-      const existing = await store.get<string>("endpoint")
-      if (!existing) await store.put("endpoint", endpoint)
-      else if (existing !== endpoint) {
-        await store.put("endpointConflict", {
-          existing,
-          incoming: endpoint,
-          account: account.login,
-        } satisfies EndpointConflict)
-      }
-      if (!(await store.get<string>("secret"))) await store.put("secret", newSecret())
-      await store.put(subVersionKey(installationId), subVersion)
-      const provenance = {
-        installationId,
-        repoId: null,
-        isPrivate: true,
-        accountId: account.id,
-        subVersion,
-      }
-      for (const record of legacyRecords) {
-        const key = recordKey(record.receivedAt, installationId, record.delivery)
-        await store.put(key, { ...record, ...provenance })
-        await this.markSeen(store, installationId, record.delivery, record.receivedAt, now)
-      }
-      for (const [key, item] of legacyQueue) {
-        const dueAt = keyTime(key)
-        const delivery = item.delivery.delivery
-        const { attempts, firstAt } = item
-        await store.put(queueKey(dueAt, installationId, delivery), {
-          ...item.delivery,
-          ...provenance,
-          attempts,
-          firstAt,
-          recordKey: recordKey(keyTime(item.record), installationId, delivery),
-          charged: true,
-          heldForAuth: account.id !== owner.id && !(await store.get<OAuth>("oauth")),
-          heldForSync: false,
-          notBefore: attempts > 0 ? firstAt : dueAt,
-        } satisfies UserQueued)
-        await this.markSeen(store, installationId, delivery, firstAt, now)
-        await schedule(store, dueAt)
-      }
-      await trimRecords(store)
-      await store.put(migrated, true)
-      return true
-    })
-  }
-
   private async markSeen(
     store: Store,
     installationId: number,
     delivery: string,
-    at: number,
     now: number,
   ): Promise<void> {
-    if (at + SEEN_TTL <= now) return
     const key = seenKey(installationId, delivery)
-    const current = await store.get<number>(key)
-    if (current !== undefined && current >= at) return
-    await store.put(key, at)
-    await store.put(`expiry:${timeKey(at + SEEN_TTL)}:${key}`, key)
-    await schedule(store, at + SEEN_TTL)
+    await store.put(key, now)
+    await store.put(`expiry:${timeKey(now + SEEN_TTL)}:${key}`, key)
+    await schedule(store, now + SEEN_TTL)
   }
 
   private async startSync(store: Store, id: number, now: number): Promise<void> {
@@ -626,11 +526,7 @@ export class UserCore {
     const { installationId } = provenance
     const { run } = parsed
     const eligible = async (store: Store) => {
-      if (
-        !(await store.get<string>("endpoint")) ||
-        !(await store.get<string>("secret")) ||
-        (await store.get("endpointConflict"))
-      )
+      if (!(await store.get<string>("endpoint")) || !(await store.get<string>("secret")))
         return false
       const seen = await store.get<number>(seenKey(installationId, delivery))
       return (
@@ -652,7 +548,7 @@ export class UserCore {
       const record = recordKey(now, installationId, delivery)
       const heldForAuth = authorized === "hold_auth"
       const heldForSync = authorized === "hold_sync"
-      await this.markSeen(store, installationId, delivery, now, now)
+      await this.markSeen(store, installationId, delivery, now)
       await store.put(record, {
         ...provenance,
         delivery,
@@ -857,21 +753,18 @@ export class UserCore {
       await this.finish(store, key, item, { result: "cancelled" })
       return null
     }
-    const conflict = await store.get("endpointConflict")
-    if (authorized !== "allow" || conflict) {
+    if (authorized !== "allow") {
       const expiry = item.firstAt + MAX_WAIT
       const rateUntil = await store.get<number>("rateUntil")
       const retryAt =
-        authorized === "hold_sync" && !conflict
-          ? Math.max(now + RETRY_WAIT, rateUntil ?? now)
-          : expiry
+        authorized === "hold_sync" ? Math.max(now + RETRY_WAIT, rateUntil ?? now) : expiry
       await this.move(
         store,
         key,
         {
           ...item,
           heldForAuth: authorized === "hold_auth",
-          heldForSync: authorized === "hold_sync" || Boolean(conflict),
+          heldForSync: authorized === "hold_sync",
         },
         Math.min(retryAt, expiry),
       )
@@ -899,69 +792,6 @@ export class UserCore {
       await store.put(key, item)
     }
     return { item, endpoint, secret }
-  }
-
-  private async resolveLegacy(key: string, item: UserQueued, now: number): Promise<void> {
-    if (item.repoId !== null || now >= item.firstAt + MAX_WAIT) return
-    if (item.accountId === (await this.store.get<Account>("account"))?.id) return
-    if ((await this.store.get("endpointConflict")) || (await this.store.get<boolean>("authFailed")))
-      return
-    let oauth = await this.store.get<OAuth>("oauth")
-    if (!oauth && item.legacyPublicChecked) return
-    const rateUntil = await this.store.get<number>("rateUntil")
-    if (rateUntil !== undefined && rateUntil > now) return
-    try {
-      if (oauth?.accessExpiresAt != null && oauth.accessExpiresAt <= now) {
-        oauth = await this.refreshOAuth(oauth, now)
-        if (!oauth) return
-      }
-      const repository = await this.services.legacyRepository(
-        item.run,
-        oauth?.accessToken ?? null,
-        now,
-      )
-      await this.store.transaction(async (store) => {
-        if ((await store.get<OAuth>("oauth"))?.version !== oauth?.version) return
-        const current = await store.get<UserQueued>(key)
-        if (!current || current.repoId !== null) return
-        if (repository) {
-          await store.put(key, { ...current, ...repository })
-          await updateRecord(store, current.recordKey, repository)
-        } else if (oauth) {
-          await this.finish(store, key, current, { result: "cancelled" })
-        } else {
-          await store.put(key, { ...current, legacyPublicChecked: true })
-        }
-      })
-    } catch (error) {
-      await this.store.transaction(async (store) => {
-        if ((await store.get<OAuth>("oauth"))?.version !== oauth?.version) return
-        const current = await store.get<UserQueued>(key)
-        if (!current) return
-        if (oauth && error instanceof GitHubError && error.kind === "auth") {
-          if (
-            error.status === 401 ||
-            (oauth.accessExpiresAt !== null && oauth.accessExpiresAt <= now)
-          ) {
-            await this.clearAuthorization(store)
-            await store.put("authFailed", true)
-            return
-          }
-          await this.finish(store, key, current, { result: "cancelled" })
-          return
-        }
-        const retryAt =
-          error instanceof GitHubError ? (error.retryAfterAt ?? now + RETRY_WAIT) : now + RETRY_WAIT
-        if (oauth && error instanceof GitHubError && error.kind === "rate")
-          await store.put("rateUntil", retryAt)
-        await this.move(
-          store,
-          key,
-          { ...current, heldForSync: true },
-          Math.min(retryAt, item.firstAt + MAX_WAIT),
-        )
-      })
-    }
   }
 
   drain(now: number, clock = () => now): Promise<void> {
@@ -1015,7 +845,6 @@ export class UserCore {
   private async deliver(key: string, snapshot: UserQueued, clock: () => number): Promise<void> {
     this.sending.add(key)
     try {
-      await this.resolveLegacy(key, snapshot, clock())
       const account = snapshot.charged ? undefined : await this.store.get<Account>("account")
       const sponsor = account ? await this.paid(account) : null
       const prepared = await this.store.transaction((store) =>
@@ -1060,7 +889,6 @@ export class UserCore {
   async retryNow(now: number): Promise<number> {
     return this.store.transaction(async (store) => {
       let moved = 0
-      if (await store.get("endpointConflict")) return moved
       for (const [key, item] of await store.list<UserQueued>({ prefix: "q:" })) {
         if (item.attempts === 0 || item.heldForAuth || item.heldForSync || this.sending.has(key))
           continue
@@ -1110,11 +938,9 @@ export class UserCore {
       }
       const queued = await store.list<UserQueued>({ prefix: "q:" })
       const first = queued.keys().next().value
-      const endpointConflict = (await store.get<EndpointConflict>("endpointConflict")) ?? null
       const pending = [...queued.values()]
       return {
         endpoint: (await store.get<string>("endpoint")) ?? null,
-        endpointConflict,
         authFailed:
           (await store.get<boolean>("authFailed")) === true ||
           pending.some((item) => item.heldForAuth) ||
@@ -1124,9 +950,9 @@ export class UserCore {
         queue: {
           size: queued.size,
           nextAt: first === undefined ? null : keyTime(first),
-          failing:
-            !endpointConflict &&
-            pending.some((item) => item.attempts > 0 && !item.heldForAuth && !item.heldForSync),
+          failing: pending.some(
+            (item) => item.attempts > 0 && !item.heldForAuth && !item.heldForSync,
+          ),
         },
         records,
       }
@@ -1165,11 +991,7 @@ interface PendingChange {
 
 type InstallationUser = Pick<
   UserCore,
-  | "activateSubscription"
-  | "acceptFromInstallation"
-  | "revokeInstallation"
-  | "installationChanged"
-  | "migrateFromLegacy"
+  "activateSubscription" | "acceptFromInstallation" | "revokeInstallation" | "installationChanged"
 >
 
 export class InstallationCore {
@@ -1190,50 +1012,8 @@ export class InstallationCore {
     return result
   }
 
-  ensureMigrated(now: number): Promise<void> {
-    return this.serial(() => this.migrate(now))
-  }
-
-  private async migrate(now: number): Promise<void> {
-    if (await this.store.get<boolean>("m:done")) return
-    const registration = await this.store.get<Registration>("registration")
-    if (!registration || !registration.owner || !registration.account) {
-      await this.store.put("m:done", true)
-      return
-    }
-    const legacyQueue = [...(await this.store.list<LegacyQueue>({ prefix: "q:" }))]
-    const records = await this.store.list<LegacyRecord>({ prefix: "r:" })
-    const subscription = {
-      user: registration.owner,
-      version: 1,
-      subscribedAt: registration.registeredAt,
-    }
-    const adopted = await this.user(registration.owner.id).migrateFromLegacy(
-      {
-        ...registration,
-        installationId: this.installationId,
-        subVersion: subscription.version,
-        legacyQueue,
-        legacyRecords: [...records.values()],
-      },
-      now,
-    )
-    await this.store.transaction(async (store) => {
-      if (adopted) {
-        await store.put(`sub:${registration.owner.id}`, subscription)
-        await store.put("subVersion", subscription.version)
-      }
-      await store.put("account", registration.account)
-      for (const [key] of legacyQueue) await store.delete(key)
-      for (const key of records.keys()) await store.delete(key)
-      await store.delete("registration")
-      await store.put("m:done", true)
-    })
-  }
-
   subscribe(user: Account, account: Account, now: number): Promise<number | null> {
     return this.serial(async () => {
-      await this.migrate(now)
       if ((await this.state()) !== "active" || (await this.store.get<PendingChange>("change")))
         return null
       const version = ((await this.store.get<number>("subVersion")) ?? 0) + 1
@@ -1252,9 +1032,8 @@ export class InstallationCore {
     })
   }
 
-  unsubscribe(userId: number, now: number, version?: number): Promise<void> {
+  unsubscribe(userId: number, version?: number): Promise<void> {
     return this.serial(async () => {
-      await this.migrate(now)
       const key = `sub:${userId}`
       const sub = await this.store.get<Subscription>(key)
       if (!sub || (version !== undefined && version !== sub.version)) return
@@ -1264,12 +1043,8 @@ export class InstallationCore {
     })
   }
 
-  isSubscribed(
-    userId: number,
-    now: number,
-  ): Promise<{ state: InstallationState; version: number | null }> {
+  isSubscribed(userId: number): Promise<{ state: InstallationState; version: number | null }> {
     return this.serial(async () => {
-      await this.migrate(now)
       const state = await this.state()
       const sub =
         state === "deleted" ? undefined : await this.store.get<Subscription>(`sub:${userId}`)
@@ -1283,7 +1058,6 @@ export class InstallationCore {
 
   enqueueFanout(delivery: string, parsed: ParsedWorkflowRun, now: number): Promise<boolean> {
     return this.serial(async () => {
-      await this.migrate(now)
       return this.store.transaction(async (store) => {
         if ((await this.state(store)) !== "active" || (await store.get(`removed:${parsed.repoId}`)))
           return false
@@ -1336,7 +1110,6 @@ export class InstallationCore {
 
   private change(change: InstallationChange, now: number): Promise<void> {
     return this.serial(async () => {
-      await this.migrate(now)
       while (await this.store.get<PendingChange>("change")) {
         if (!(await this.processChange(now))) throw new Error("Installation change still pending")
       }
@@ -1396,7 +1169,6 @@ export class InstallationCore {
 
   drainFanout(now: number): Promise<void> {
     return this.serial(async () => {
-      await this.migrate(now)
       try {
         const change = await this.store.get<PendingChange>("change")
         if (change && change.dueAt <= now) await this.processChange(now)

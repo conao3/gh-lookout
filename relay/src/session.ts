@@ -1,7 +1,5 @@
 import * as z from "zod"
-import { type StoredInstallation, readSession, signSession } from "./github.ts"
-
-import { AccountSchema } from "./lib.ts"
+import { readSession, signSession } from "./github.ts"
 
 export const COOKIE = "lookout_session"
 
@@ -43,20 +41,4 @@ export const clearCookie = `${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; 
 
 export function sameOrigin(request: Request, publicUrl: string): boolean {
   return request.headers.get("Origin") === new URL(publicUrl).origin
-}
-
-const LegacySessionSchema = SessionSchema.extend({
-  installations: z.array(
-    z.object({ id: z.number(), account: AccountSchema, allRepositories: z.boolean() }),
-  ),
-})
-
-export async function readLegacyInstallations(
-  request: Request,
-  secret: string,
-  now: number,
-): Promise<StoredInstallation[]> {
-  const token = cookieValue(request, COOKIE)
-  const session = token ? await readSession(secret, token, LegacySessionSchema) : null
-  return session && session.exp > now ? session.installations : []
 }

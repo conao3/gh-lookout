@@ -3,7 +3,6 @@ import * as z from "zod"
 import { SCRIPT, STYLE } from "./assets.ts"
 import {
   InstallationCore,
-  type LegacyMigration,
   type SendResult,
   type Settings,
   SponsorsCore,
@@ -17,7 +16,6 @@ import {
   appJwt,
   exchangeCode,
   getUser,
-  getWorkflowRepository,
   installationToken,
   isSponsoredBy,
   listInstallationRepositoriesPage,
@@ -42,7 +40,6 @@ import {
   SESSION_SECONDS,
   clearCookie,
   cookieValue,
-  readLegacyInstallations,
   readCookieSession,
   sameOrigin,
   sessionCookie,
@@ -138,13 +135,12 @@ export class User extends DurableObject<Env> {
       this.env.SPONSORS.get(this.env.SPONSORS.idFromName("global")).isSponsor(account),
     refreshToken: (token) => refreshUserToken(this.env.CLIENT_ID, this.env.CLIENT_SECRET, token),
     repositoriesPage: listInstallationRepositoriesPage,
-    legacyRepository: getWorkflowRepository,
     unsubscribe: (id, account, version) =>
       installation(this.env, id).unsubscribe(account.id, version),
   })
 
   setEndpoint(account: Account, endpoint: string) {
-    return this.core.setEndpoint(account, endpoint, Date.now())
+    return this.core.setEndpoint(account, endpoint)
   }
 
   rotate(account: Account) {
@@ -192,10 +188,6 @@ export class User extends DurableObject<Env> {
     return this.core.acceptFromInstallation(delivery, parsed, version, now)
   }
 
-  migrateFromLegacy(data: LegacyMigration, now: number) {
-    return this.core.migrateFromLegacy(data, now)
-  }
-
   retryNow() {
     return this.core.retryNow(Date.now())
   }
@@ -220,20 +212,16 @@ export class Installation extends DurableObject<Env> {
     (id) => user(this.env, id),
   )
 
-  ensureMigrated() {
-    return this.core.ensureMigrated(Date.now())
-  }
-
   subscribe(owner: Account, account: Account) {
     return this.core.subscribe(owner, account, Date.now())
   }
 
   unsubscribe(userId: number, version?: number) {
-    return this.core.unsubscribe(userId, Date.now(), version)
+    return this.core.unsubscribe(userId, version)
   }
 
   isSubscribed(userId: number) {
-    return this.core.isSubscribed(userId, Date.now())
+    return this.core.isSubscribed(userId)
   }
 
   enqueueFanout(delivery: string, parsed: ParsedWorkflowRun) {
@@ -424,26 +412,9 @@ const DONE = new Map<string, Flash>([
   ],
 ])
 
-async function accessibleInstallations(env: Env, session: Session, request: Request) {
-  return (
-    (await user(env, session.userId).installations()) ??
-    (await readLegacyInstallations(request, env.SESSION_SECRET, Date.now()))
-  )
-}
-
-async function migrateInstallations(env: Env, entries: StoredInstallation[]): Promise<void> {
-  await Promise.all(entries.map(({ id }) => installation(env, id).ensureMigrated()))
-}
-
-async function accountView(
-  env: Env,
-  session: Session,
-  request: Request,
-  flash: Flash | null,
-): Promise<Response> {
-  const entries = await accessibleInstallations(env, session, request)
-  await migrateInstallations(env, entries)
+async function accountView(env: Env, session: Session, flash: Flash | null): Promise<Response> {
   const stub = user(env, session.userId)
+  const entries = await stub.installations()
   const [usage, overview, rows] = await Promise.all([
     stub.usage(ownerOf(session)),
     stub.overview(),
@@ -515,7 +486,7 @@ async function accountAction(request: Request, env: Env, action: string): Promis
       })
     }
     case "test":
-      return accountView(env, session, request, pingMessage(await stub.ping()))
+      return accountView(env, session, pingMessage(await stub.ping()))
     case "retry":
       return redirect(`/account?done=${(await stub.retryNow()) > 0 ? "retry" : "retry-none"}`)
     case "rotate": {
@@ -529,7 +500,7 @@ async function accountAction(request: Request, env: Env, action: string): Promis
       return redirect("/account?done=disconnected")
     case "subscribe":
     case "unsubscribe": {
-      const entries = await accessibleInstallations(env, session, request)
+      const entries = await stub.installations()
       const chosen = entries.find((entry) => String(entry.id) === field("installation"))
       if (!chosen) {
         return htmlResponse(
@@ -549,7 +520,7 @@ async function accountAction(request: Request, env: Env, action: string): Promis
       }
       if ((await selected.subscribe(owner, chosen.account)) !== null)
         return redirect("/account?done=subscribed")
-      return accountView(env, session, request, {
+      return accountView(env, session, {
         tone: "attention",
         text: "To subscribe, save your daemon endpoint and check that the installation is active. Sign in again to update your GitHub access.",
       })
@@ -594,12 +565,7 @@ export default {
     }
     if (path === "/account") {
       if (!session) return signIn(env)
-      return accountView(
-        env,
-        session,
-        request,
-        DONE.get(url.searchParams.get("done") ?? "") ?? null,
-      )
+      return accountView(env, session, DONE.get(url.searchParams.get("done") ?? "") ?? null)
     }
     return htmlResponse(
       errorPage(

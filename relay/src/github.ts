@@ -1,5 +1,5 @@
 import * as z from "zod"
-import { type Account, type RunRecord, AccountSchema } from "./lib.ts"
+import { type Account, AccountSchema } from "./lib.ts"
 
 const encoder = new TextEncoder()
 
@@ -228,11 +228,9 @@ export interface StoredInstallation {
   allRepositories: boolean
 }
 
-async function userApi(path: string, token: string | null, now = Date.now()): Promise<Response> {
+async function userApi(path: string, token: string, now = Date.now()): Promise<Response> {
   const response = await fetch(new URL(path, API), {
-    headers: token
-      ? headers(token)
-      : { Accept: "application/vnd.github+json", "User-Agent": "gh-lookout-relay" },
+    headers: headers(token),
     redirect: "manual",
     signal: AbortSignal.timeout(10_000),
   })
@@ -299,25 +297,5 @@ export async function listInstallationRepositoriesPage(
     repositories: result.repositories,
     totalCount: result.total_count,
     nextPage: nextPage(response, page, result.total_count),
-  }
-}
-
-const WorkflowRepository = z.object({
-  id: z.number(),
-  head_sha: z.string(),
-  repository: z.object({ id: z.number(), private: z.boolean() }),
-})
-
-export async function getWorkflowRepository(run: RunRecord, token: string | null, now: number) {
-  const repo = run.repo.split("/").map(encodeURIComponent).join("/")
-  try {
-    const response = await userApi(`/repos/${repo}/actions/runs/${run.run_id}`, token, now)
-    const result = WorkflowRepository.parse(await response.json())
-    if (result.id !== run.run_id || result.head_sha !== run.head_sha) return null
-    if (!token && result.repository.private) return null
-    return { repoId: result.repository.id, isPrivate: result.repository.private }
-  } catch (error) {
-    if (error instanceof GitHubError && error.status === 404) return null
-    throw error
   }
 }

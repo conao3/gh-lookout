@@ -2,7 +2,6 @@ import { afterEach, describe, expect, test, vi } from "vite-plus/test"
 import * as z from "zod"
 import {
   InstallationCore,
-  RECORD_LIMIT,
   type Send,
   type SendResult,
   SponsorsCore,
@@ -26,8 +25,8 @@ import {
   type RepositoryPage,
   GitHubError,
   appJwt,
-  getWorkflowRepository,
   exchangeCode,
+  getUser,
   listInstallationRepositoriesPage,
   listUserInstallations,
   readSession,
@@ -308,14 +307,6 @@ describe("sessions", () => {
     expect(clearCookie).toContain("Max-Age=0")
   })
 
-  test("legacy cookie fields are tolerated and stripped", async () => {
-    const token = await signSession("s", {
-      ...session,
-      installations: [{ id: 3, account, allRepositories: true }],
-    })
-    expect(await readCookieSession(withCookie(`lookout_session=${token}`), "s", 0)).toEqual(session)
-  })
-
   test("only same-origin posts are accepted", () => {
     expect(sameOrigin(originPost("https://lookout.test"), "https://lookout.test")).toBe(true)
     expect(sameOrigin(originPost("https://evil.test"), "https://lookout.test")).toBe(false)
@@ -404,7 +395,6 @@ function setup(
     send?: Send
     page?: ConstructorParameters<typeof UserCore>[2]["repositoriesPage"]
     refresh?: ConstructorParameters<typeof UserCore>[2]["refreshToken"]
-    legacy?: ConstructorParameters<typeof UserCore>[2]["legacyRepository"]
   } = {},
 ) {
   const users = new Map<number, { core: UserCore; store: MemoryStore }>()
@@ -418,11 +408,8 @@ function setup(
         isSponsor: async () => false,
         refreshToken: options.refresh ?? (async () => tokens),
         repositoriesPage: options.page ?? (async () => repositories([81])),
-        legacyRepository:
-          options.legacy ??
-          (async (_run, token) => (token ? { repoId: 81, isPrivate: true } : null)),
         unsubscribe: (installationId, subscriber, version) =>
-          install(installationId).core.unsubscribe(subscriber.id, START, version),
+          install(installationId).core.unsubscribe(subscriber.id, version),
       })
       entry = { core, store }
       users.set(id, entry)
@@ -440,7 +427,7 @@ function setup(
   }
   const subscribe = async (user: Account, ids = [listed(3)], credentials = tokens) => {
     const { core } = userOf(user.id)
-    const { secret } = await core.setEndpoint(user, `https://${user.login}.test/relay`, START)
+    const { secret } = await core.setEndpoint(user, `https://${user.login}.test/relay`)
     await core.signIn(user, credentials, ids, START)
     for (const entry of ids)
       expect(await install(entry.id).core.subscribe(user, entry.account, START)).not.toBeNull()
@@ -510,7 +497,7 @@ describe("fan-out and delivery", () => {
     expect((await userOf(account.id).core.overview(START)).queue.size).toBe(1)
     expect((await userOf(second.id).core.overview(START)).queue.size).toBe(0)
     await core.enqueueFanout("old-version", parsed(), START + 1)
-    await core.unsubscribe(second.id, START + 1)
+    await core.unsubscribe(second.id)
     await core.subscribe(second, owner, START + 1)
     await core.drainFanout(START + 1)
     expect((await userOf(second.id).core.overview(START + 1)).queue.size).toBe(0)
@@ -550,8 +537,8 @@ describe("fan-out and delivery", () => {
     })
     await subscribe(account, [listed(3), listed(4)])
     const { core, store } = userOf(account.id)
-    const version = (await install(3).core.isSubscribed(account.id, START)).version!
-    const otherVersion = (await install(4).core.isSubscribed(account.id, START)).version!
+    const version = (await install(3).core.isSubscribed(account.id)).version!
+    const otherVersion = (await install(4).core.isSubscribed(account.id)).version!
     const immediate = { ...parsed(4), run: run("in_progress") }
     await core.acceptFromInstallation(
       "block",
@@ -573,7 +560,7 @@ describe("fan-out and delivery", () => {
     const { subscribe, install, userOf } = setup()
     await subscribe(account)
     const { core, store } = userOf(account.id)
-    const version = (await install(3).core.isSubscribed(account.id, START)).version!
+    const version = (await install(3).core.isSubscribed(account.id)).version!
     await Promise.all([
       core.acceptFromInstallation("same", parsed(), version, START),
       core.acceptFromInstallation("same", parsed(), version, START),
@@ -593,7 +580,7 @@ describe("private repository access", () => {
     await subscribe(account)
     const { core, store } = userOf(account.id)
     await core.drain(START)
-    const version = (await install(3).core.isSubscribed(account.id, START)).version!
+    const version = (await install(3).core.isSubscribed(account.id)).version!
     await core.acceptFromInstallation("denied", parsed(3, 999, true), version, START + 1)
     expect((await store.list({ prefix: "q:" })).size).toBe(0)
     await core.acceptFromInstallation("allowed", parsed(3, 81, true), version, START + 1)
@@ -637,7 +624,7 @@ describe("private repository access", () => {
     const { userOf, install, subscribe } = setup({ page, send })
     await subscribe(account)
     const { core, store } = userOf(account.id)
-    const version = (await install(3).core.isSubscribed(account.id, START)).version!
+    const version = (await install(3).core.isSubscribed(account.id)).version!
     await core.acceptFromInstallation("private", parsed(3, 1201, true), version, START)
     await core.drain(START)
     expect(page).toHaveBeenCalledTimes(10)
@@ -684,23 +671,19 @@ describe("private repository access", () => {
 })
 
 describe("GitHub OAuth and API", () => {
-  test("legacy repository identity comes from the exact workflow run", async () => {
-    const payload = { id: 1, head_sha: "0123456789abcdef", repository: { id: 81, private: false } }
+  test("GitHub user requests use manual redirects and report redirects as transient errors", async () => {
     const fetcher = vi
       .fn()
-      .mockResolvedValueOnce(Response.json(payload))
-      .mockResolvedValueOnce(Response.json({ ...payload, head_sha: "other" }))
-      .mockResolvedValueOnce(Response.json({ ...payload, repository: { id: 90, private: true } }))
+      .mockResolvedValue(Response.redirect("https://api.github.com/redirected", 302))
     vi.stubGlobal("fetch", fetcher)
-    expect(await getWorkflowRepository(run("completed"), null, START)).toEqual({
-      repoId: 81,
-      isPrivate: false,
-    })
-    expect(String(fetcher.mock.calls[0]?.[0])).toBe(
-      "https://api.github.com/repos/octo/repo/actions/runs/1",
+
+    const request = getUser("token")
+    await expect(request).rejects.toBeInstanceOf(GitHubError)
+    await expect(request).rejects.toMatchObject({ kind: "transient", status: 302 })
+    expect(fetcher).toHaveBeenCalledExactlyOnceWith(
+      new URL("https://api.github.com/user"),
+      expect.objectContaining({ redirect: "manual" }),
     )
-    expect(await getWorkflowRepository(run("completed"), "token", START)).toBeNull()
-    expect(await getWorkflowRepository(run("completed"), null, START)).toBeNull()
   })
 
   test("token exchanges persist both expiries and distinguish invalid refresh tokens", async () => {
@@ -877,7 +860,7 @@ describe("GitHub OAuth and API", () => {
     await subscribe(account)
     const { core, store } = userOf(account.id)
     await core.drain(START)
-    const version = (await install(3).core.isSubscribed(account.id, START)).version!
+    const version = (await install(3).core.isSubscribed(account.id)).version!
     await core.acceptFromInstallation("miss", parsed(3, 99, true), version, START + 300_000)
     await core.drain(START + 300_000)
     expect(await store.get("access:3")).toMatchObject({
@@ -891,171 +874,6 @@ describe("GitHub OAuth and API", () => {
     expect(await store.get("oauth")).toBeUndefined()
     expect(await core.overview(START + 301_000)).toMatchObject({ authFailed: true, records: [] })
     expect(await store.get("access:3")).toBeUndefined()
-  })
-})
-
-async function seedLegacy(
-  store: MemoryStore,
-  accountOwner = account,
-  endpoint = "https://legacy.test/relay",
-  delivery = "legacy",
-  attempts = 2,
-) {
-  const record = `r:${START}:${delivery}`
-  await store.put("registration", {
-    owner: account,
-    account: accountOwner,
-    endpoint,
-    registeredAt: START - 20_000,
-  })
-  await store.put(record, {
-    delivery,
-    receivedAt: START,
-    repo: "octo/repo",
-    sha: "abc",
-    workflow: "CI",
-    status: "completed",
-    delayed: true,
-    attempts,
-    result: "retrying",
-    dueAt: START + 500,
-    httpStatus: 503,
-  })
-  await store.put(`q:${START + 500}:${delivery}`, {
-    delivery: { delivery, run: run("completed"), delayed: true, notice: null },
-    attempts,
-    firstAt: START,
-    record,
-  })
-}
-
-describe("legacy migration", () => {
-  test.each(["account", "webhook", "alarm"] as const)(
-    "can start with %s and retry a lost acknowledgment",
-    async (entry) => {
-      const { userOf, install } = setup()
-      const { core, store } = userOf(account.id)
-      const inst = install(3)
-      await seedLegacy(inst.store)
-      await store.put("secret", "keep-me")
-      await store.put(`count:${weekOf(START)}`, 40)
-      const migrate = core.migrateFromLegacy.bind(core)
-      vi.spyOn(core, "migrateFromLegacy").mockImplementationOnce(async (...args) => {
-        await migrate(...args)
-        throw new Error("lost acknowledgment")
-      })
-      const enter = (installation: InstallationCore) =>
-        entry === "account"
-          ? installation.isSubscribed(account.id, START)
-          : entry === "alarm"
-            ? installation.drainFanout(START)
-            : installation.enqueueFanout("fresh", parsed(), START)
-      await expect(enter(inst.core)).rejects.toThrow("lost acknowledgment")
-      expect(await inst.store.get("registration")).toBeDefined()
-      expect(await inst.store.get("m:done")).toBeUndefined()
-      const restarted = new InstallationCore(inst.store, 3, (uid) => userOf(uid).core)
-      await enter(restarted)
-      expect(await inst.store.get("m:done")).toBe(true)
-      expect(await inst.store.get("registration")).toBeUndefined()
-      expect((await inst.store.list({ prefix: "q:" })).size).toBe(0)
-      expect((await inst.store.list({ prefix: "r:" })).size).toBe(0)
-      expect(await store.get(queueKey(START + 500, 3, "legacy"))).toMatchObject({
-        attempts: 2,
-        charged: true,
-      })
-      expect(store.alarm).toBe(START + 500)
-      expect(await store.get("secret")).toBe("keep-me")
-      expect((await core.usage(account, START)).count).toBe(40)
-      expect((await core.overview(START)).records).toHaveLength(1)
-    },
-  )
-
-  test("conflicting endpoints hold the queue until saved and private legacy rows need authorization", async () => {
-    const send = vi.fn(ok)
-    const { userOf, install } = setup({ send })
-    await seedLegacy(install(3).store)
-    await seedLegacy(install(4).store, owner, "https://different.test/relay", "org", 0)
-    await install(3).core.ensureMigrated(START)
-    await install(4).core.ensureMigrated(START)
-    const { core, store } = userOf(account.id)
-    expect(await core.overview(START)).toMatchObject({
-      endpoint: "https://legacy.test/relay",
-      endpointConflict: { incoming: "https://different.test/relay" },
-      authFailed: true,
-      records: [expect.objectContaining({ delivery: "legacy" })],
-    })
-    await core.drain(START + 500)
-    expect(send).not.toHaveBeenCalled()
-    await core.setEndpoint(account, "https://chosen.test/relay", START + 501)
-    await core.drain(START + 501)
-    expect(send).toHaveBeenCalledTimes(1)
-    await core.signIn(account, tokens, [listed(3, account), listed(4)], START + 502)
-    await core.drain(START + 502)
-    expect(send).toHaveBeenCalledTimes(2)
-    expect((await store.list({ prefix: "q:" })).size).toBe(0)
-    expect((await core.usage(account, START)).count).toBe(0)
-  })
-
-  test("Retry now leaves a failed migration item held for authorization", async () => {
-    const { userOf, install } = setup()
-    const inst = install(3)
-    await seedLegacy(inst.store, owner)
-    await inst.core.ensureMigrated(START)
-    const { core, store } = userOf(account.id)
-    expect(await store.get(queueKey(START + 500, 3, "legacy"))).toMatchObject({
-      heldForAuth: true,
-      attempts: 2,
-    })
-    expect(await core.retryNow(START + 1)).toBe(0)
-    expect(store.alarm).toBe(START + 500)
-  })
-
-  test("a migrated public organization run can resume without a user token", async () => {
-    const legacy = vi.fn(async () => ({ repoId: 81, isPrivate: false }))
-    const send = vi.fn(ok)
-    const { userOf, install } = setup({ legacy, send })
-    const inst = install(3)
-    await seedLegacy(inst.store, owner)
-    await inst.core.ensureMigrated(START)
-    const { core } = userOf(account.id)
-    await core.drain(START + 500)
-    expect(legacy).toHaveBeenCalledWith(run("completed"), null, START + 500)
-    expect(send).toHaveBeenCalledTimes(1)
-    expect((await core.overview(START + 500)).records[0]).toMatchObject({
-      repoId: 81,
-      isPrivate: false,
-    })
-  })
-
-  test("migration merges the newest records across installations", async () => {
-    const { userOf, install } = setup()
-    for (const id of [3, 4]) {
-      const { store, core } = install(id)
-      await seedLegacy(store)
-      for (let i = 1; i <= RECORD_LIMIT; i++) {
-        const saved = await store.get<object>(`r:${START}:legacy`)
-        await store.put(`r:${START + i}:${id}-${i}`, {
-          ...saved,
-          delivery: `${id}-${i}`,
-          receivedAt: START + i,
-        })
-      }
-      await core.ensureMigrated(START + RECORD_LIMIT)
-    }
-    const overview = await userOf(account.id).core.overview(START + RECORD_LIMIT)
-    expect(overview.records).toHaveLength(RECORD_LIMIT)
-    expect(overview.records[0]?.delivery).toBe(`4-${RECORD_LIMIT}`)
-    expect(overview.records.every((record) => record.receivedAt >= START + 26)).toBe(true)
-  })
-
-  test("disconnect prevents a later undiscovered legacy registration from restoring an endpoint", async () => {
-    const { userOf, install } = setup()
-    const inst = install(3)
-    await seedLegacy(inst.store)
-    await userOf(account.id).core.disconnect(START)
-    await inst.core.ensureMigrated(START + 1)
-    expect((await inst.core.isSubscribed(account.id, START + 1)).version).toBeNull()
-    expect((await userOf(account.id).core.overview(START + 1)).endpoint).toBeNull()
   })
 })
 
@@ -1103,7 +921,7 @@ async function harness() {
   ).split(";")[0]!
   const route = (path: string, init?: RequestInit) =>
     worker.fetch(new Request(`${PUBLIC_URL}${path}`, init), env)
-  const getAccount = (session = cookie) => route("/account", { headers: { Cookie: session } })
+  const getAccount = () => route("/account", { headers: { Cookie: cookie } })
   const post = (action: string, fields = {}) =>
     route(`/account/${action}`, {
       method: "POST",
@@ -1194,25 +1012,9 @@ describe("HTTP routes", () => {
     const user = users.get(String(account.id))
     await user.signIn(account, tokens, [])
     expect((await post("disconnect")).headers.get("Location")).toBe("/account?done=disconnected")
-    expect(await user.overview()).toMatchObject({ endpoint: null, endpointConflict: null })
+    expect(await user.overview()).toMatchObject({ endpoint: null })
     expect(await users.entries.get(String(account.id))?.store.get("oauth")).toBeUndefined()
     expect(fetcher).toHaveBeenCalledTimes(1)
-  })
-
-  test("account-first migration renders the saved endpoint and subscription for a legacy cookie", async () => {
-    const { getAccount, installations } = await harness()
-    installations.get("3")
-    await seedLegacy(installations.entries.get("3")!.store)
-    const token = await signSession(COOKIE_SECRET, {
-      login: account.login,
-      userId: account.id,
-      exp: Date.now() + DAY,
-      installations: [listed(3, account)],
-    })
-    const page = await (await getAccount(`lookout_session=${token}`)).text()
-    expect(page).toContain("https://legacy.test/relay")
-    expect(page).toContain("1 of 1 installations subscribed")
-    expect(page).toContain("Unsubscribe")
   })
 
   test("signed lifecycle webhooks revoke access and pending sends", async () => {
@@ -1317,7 +1119,6 @@ describe("HTTP routes", () => {
       },
       {
         endpoint: 'https://a.test/relay?"x',
-        endpointConflict: null,
         authFailed: true,
         records: [],
         queue: { size: 1, nextAt: START, failing: true },
