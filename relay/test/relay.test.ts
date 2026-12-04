@@ -34,7 +34,7 @@ import {
   signSession,
 } from "../src/github.ts"
 import worker, { type Env, Installation, User } from "../src/index.ts"
-import { escapeHtml, html } from "../src/html.ts"
+import { escapeHtml, html, icon, layout } from "../src/html.ts"
 import { clearCookie, readCookieSession, sameOrigin, sessionCookie } from "../src/session.ts"
 import { accountPage, secretPage, utcTime, weekEnds } from "../src/views/account.ts"
 import { homePage } from "../src/views/home.ts"
@@ -327,7 +327,7 @@ describe("pages", () => {
   })
 
   test("the top page shows the quota and the install link", () => {
-    const page = homePage({ free: 500, delayMinutes: 10, login: null }).value
+    const page = homePage({ free: 500, delayMinutes: 10, login: null, publicUrl: PUBLIC_URL }).value
     expect(page).toContain("Free for 500 completed runs per account each week")
     expect(page).toContain("https://github.com/apps/gh-lookout/installations/new")
     expect(page).toContain('id="pricing"')
@@ -942,6 +942,247 @@ async function harness() {
   }
   return { route, getAccount, post, webhook, users, installations }
 }
+
+describe("public discovery", () => {
+  test("the home page advertises its canonical URL, previews, and discovery documents", async () => {
+    const { route } = await harness()
+    const response = await route("/?ref=github")
+    const page = await response.text()
+    const description =
+      "gh-lookout receives GitHub's workflow_run webhooks and wakes the agents waiting for CI, so they never poll the GitHub API."
+    const escapedDescription = description.replaceAll("'", "&#39;")
+    expect(response.status).toBe(200)
+    expect(response.headers.get("X-Robots-Tag")).toBeNull()
+    expect(response.headers.get("Link")).toBe(
+      `<${PUBLIC_URL}/sitemap.xml>; rel="sitemap"; type="application/xml", <${PUBLIC_URL}/llms.txt>; rel="describedby"; type="text/plain"`,
+    )
+    expect(page).not.toContain('name="robots"')
+    expect(page).toContain("<title>gh-lookout relay</title>")
+    expect(page).toContain(`<link rel="canonical" href="${PUBLIC_URL}/" />`)
+    expect(page).toContain('<link rel="icon" href="/favicon.svg" type="image/svg+xml" />')
+    expect(page).toContain('<link rel="apple-touch-icon" href="/apple-touch-icon.png" />')
+    expect(page).toContain(
+      '<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />',
+    )
+    expect(page).toContain(
+      '<meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)" />',
+    )
+    for (const [name, value] of Object.entries({
+      description: escapedDescription,
+      author: "conao3 (Naoya Yamashita)",
+      "twitter:card": "summary_large_image",
+      "twitter:site": "@conao_3",
+      "twitter:creator": "@conao_3",
+    })) {
+      expect(page).toContain(`<meta name="${name}" content="${value}" />`)
+    }
+    for (const [property, value] of Object.entries({
+      "og:title": "gh-lookout relay",
+      "og:type": "website",
+      "og:url": `${PUBLIC_URL}/`,
+      "og:image": `${PUBLIC_URL}/og/index.png`,
+      "og:image:width": "1200",
+      "og:image:height": "630",
+      "og:image:alt": "gh-lookout relay",
+      "og:site_name": "gh-lookout relay",
+      "og:locale": "en_US",
+      "og:description": escapedDescription,
+    })) {
+      expect(page).toContain(`<meta property="${property}" content="${value}" />`)
+    }
+    const json = page.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/)?.[1]
+    const author = { "@id": `${PUBLIC_URL}/#author` }
+    expect(JSON.parse(json ?? "")).toEqual({
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "WebSite",
+          name: "gh-lookout relay",
+          url: `${PUBLIC_URL}/`,
+          inLanguage: "en",
+          description,
+          author,
+        },
+        {
+          "@type": "SoftwareApplication",
+          name: "gh-lookout",
+          url: `${PUBLIC_URL}/`,
+          applicationCategory: "DeveloperApplication",
+          operatingSystem: "Linux, macOS",
+          isAccessibleForFree: true,
+          codeRepository: "https://github.com/conao3/gh-lookout",
+          author,
+        },
+        {
+          "@type": "Person",
+          ...author,
+          name: "Naoya Yamashita",
+          alternateName: "conao3",
+          url: "https://s.conao3.com/en/portfolio/",
+          image: "https://s.conao3.com/assets/icon.jpg",
+          jobTitle: "Software Engineer",
+          sameAs: [
+            "https://github.com/conao3",
+            "https://x.com/conao_3",
+            "https://www.linkedin.com/in/conao3/",
+            "https://techbookfest.org/organization/b48gui73eygdZDs02kqB1C",
+          ],
+        },
+      ],
+    })
+  })
+
+  test("JSON-LD escapes closing tags while preserving their decoded value", () => {
+    const value = '</script><script>alert("x")</script>'
+    const page = layout({ title: "Example", body: html`<p>Example</p>`, jsonLd: { value } }).value
+    expect(page).toContain("<\\/script>")
+    expect(page).not.toContain("</script><script>")
+    const json = page.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/)?.[1]
+    expect(JSON.parse(json ?? "")).toEqual({ value })
+  })
+
+  test("robots.txt applies the reference crawl policy to both agent groups", async () => {
+    const { route } = await harness()
+    const response = await route("/robots.txt")
+    expect(response.status).toBe(200)
+    expect(response.headers.get("Content-Type")).toBe("text/plain; charset=utf-8")
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=3600")
+    const [general, ai, sitemap] = (await response.text()).trimEnd().split("\n\n")
+    const policy = [
+      "Content-Signal: search=yes, ai-input=yes, ai-train=no",
+      "Allow: /",
+      "Disallow: /account",
+      "Disallow: /signin",
+      "Disallow: /setup",
+      "Disallow: /callback",
+      "Disallow: /github",
+      "Disallow: /sponsors",
+    ]
+    expect(general?.split("\n")).toEqual(["User-agent: *", ...policy])
+    expect(ai?.split("\n")).toEqual([
+      ...[
+        "GPTBot",
+        "OAI-SearchBot",
+        "ChatGPT-User",
+        "ClaudeBot",
+        "Claude-User",
+        "Claude-SearchBot",
+        "PerplexityBot",
+        "Perplexity-User",
+        "Google-Extended",
+        "Applebot-Extended",
+        "CCBot",
+      ].map((agent) => `User-agent: ${agent}`),
+      ...policy,
+    ])
+    expect(sitemap).toBe(`Sitemap: ${PUBLIC_URL}/sitemap.xml`)
+  })
+
+  test("the sitemap lists only the public homepage", async () => {
+    const { route } = await harness()
+    const response = await route("/sitemap.xml")
+    expect(response.status).toBe(200)
+    expect(response.headers.get("Content-Type")).toBe("application/xml; charset=utf-8")
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=3600")
+    expect(await response.text()).toBe(`<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>${PUBLIC_URL}/</loc></url>
+</urlset>
+`)
+  })
+
+  test("llms.txt describes setup, current relay limits, and self-hosting", async () => {
+    const { route } = await harness()
+    const response = await route("/llms.txt")
+    expect(response.status).toBe(200)
+    expect(response.headers.get("Content-Type")).toBe("text/plain; charset=utf-8")
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=3600")
+    const body = await response.text()
+    for (const line of [
+      "# gh-lookout relay",
+      "## When to use",
+      "## How it works",
+      "1. Install the gh-lookout GitHub App",
+      "2. Run `gh lookout serve`",
+      "3. Sign in with GitHub",
+      "1 completed run per account each week",
+      "10 minutes late",
+      "self-host gh-lookout",
+      `[Home](${PUBLIC_URL}/)`,
+      `[Sitemap](${PUBLIC_URL}/sitemap.xml)`,
+      "[Source repository](https://github.com/conao3/gh-lookout)",
+    ]) {
+      expect(body).toContain(line)
+    }
+  })
+
+  test("the SVG favicon reuses the relay logo", async () => {
+    const { route } = await harness()
+    const response = await route("/favicon.svg")
+    expect(response.status).toBe(200)
+    expect(response.headers.get("Content-Type")).toBe("image/svg+xml; charset=utf-8")
+    expect(response.headers.get("Cache-Control")).toBe(
+      "public, max-age=3600, stale-while-revalidate=604800",
+    )
+    const favicon = await response.text()
+    const logo = icon("logo").value.replace(/^<svg[^>]*>/, "")
+    expect(favicon).toBe(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">${logo}`)
+  })
+
+  test.each([
+    { path: "/apple-touch-icon.png", width: 180, height: 180 },
+    { path: "/og/index.png", width: 1200, height: 630 },
+  ])("$path serves a $width×$height PNG", async ({ path, width, height }) => {
+    const { route } = await harness()
+    const response = await route(path)
+    expect(response.status).toBe(200)
+    expect(response.headers.get("Content-Type")).toBe("image/png")
+    expect(response.headers.get("Cache-Control")).toBe(
+      "public, max-age=3600, stale-while-revalidate=604800",
+    )
+    const body = await response.arrayBuffer()
+    expect(Array.from(new Uint8Array(body, 0, 8))).toEqual([137, 80, 78, 71, 13, 10, 26, 10])
+    expect(new TextDecoder().decode(new Uint8Array(body, 12, 4))).toBe("IHDR")
+    expect(new DataView(body).getUint32(16)).toBe(width)
+    expect(new DataView(body).getUint32(20)).toBe(height)
+  })
+})
+
+describe("private page indexing", () => {
+  test("account, secret, error, and missing pages opt out in HTML and headers", async () => {
+    const { route, getAccount, post } = await harness()
+    const pages = [
+      { response: await getAccount(), status: 200 },
+      { response: await post("endpoint", { endpoint: "https://daemon.test/relay" }), status: 200 },
+      { response: await post("endpoint", { endpoint: "http://daemon.test/relay" }), status: 400 },
+      { response: await route("/missing"), status: 404 },
+    ]
+    for (const { response, status } of pages) {
+      expect(response.status).toBe(status)
+      expect(response.headers.get("X-Robots-Tag")).toBe("noindex")
+      const page = await response.text()
+      expect(page).toContain('<meta name="robots" content="noindex" />')
+      for (const tag of [
+        'rel="canonical"',
+        "application/ld+json",
+        'property="og:',
+        'name="twitter:',
+      ]) {
+        expect(page).not.toContain(tag)
+      }
+    }
+  })
+
+  test.each(["/account", "/signin", "/setup", "/callback"])(
+    "%s opts out of indexing on redirects",
+    async (path) => {
+      const { route } = await harness()
+      const response = await route(path)
+      expect(response.status).toBe(303)
+      expect(response.headers.get("X-Robots-Tag")).toBe("noindex")
+    },
+  )
+})
 
 describe("HTTP routes", () => {
   test("setup_action callbacks require a matching state before any exchange", async () => {

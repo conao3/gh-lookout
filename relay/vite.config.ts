@@ -1,6 +1,18 @@
+import { readFile } from "node:fs/promises"
 import { defineConfig } from "vite-plus"
 
 export default defineConfig({
+  plugins: [
+    {
+      name: "worker-png",
+      enforce: "pre",
+      async load(id) {
+        if (!id.endsWith(".png")) return null
+        const bytes = await readFile(id)
+        return `export default Uint8Array.fromBase64(${JSON.stringify(bytes.toString("base64"))}).buffer`
+      },
+    },
+  ],
   fmt: {
     semi: false,
     singleQuote: false,

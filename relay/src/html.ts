@@ -14,6 +14,15 @@ export class Html {
   }
 }
 
+export class HtmlPage extends Html {
+  constructor(
+    value: string,
+    readonly noindex: boolean,
+  ) {
+    super(value)
+  }
+}
+
 type Part = Html | string | number | null | undefined | false | readonly Part[]
 
 function render(part: Part): string {
@@ -31,6 +40,9 @@ export function html(strings: TemplateStringsArray, ...values: Part[]): Html {
   return new Html(out)
 }
 
+export const SITE_NAME = "gh-lookout relay"
+export const SITE_DESCRIPTION =
+  "gh-lookout receives GitHub's workflow_run webhooks and wakes the agents waiting for CI, so they never poll the GitHub API."
 export const REPO_URL = "https://github.com/conao3/gh-lookout"
 export const APP_URL = "https://github.com/apps/gh-lookout"
 export const INSTALL_URL = `${APP_URL}/installations/new`
@@ -54,6 +66,8 @@ const PATHS = {
   menu: '<path d="M1 2.75A.75.75 0 0 1 1.75 2h12.5a.75.75 0 0 1 0 1.5H1.75A.75.75 0 0 1 1 2.75Zm0 5A.75.75 0 0 1 1.75 7h12.5a.75.75 0 0 1 0 1.5H1.75A.75.75 0 0 1 1 7.75ZM1.75 12h12.5a.75.75 0 0 1 0 1.5H1.75a.75.75 0 0 1 0-1.5Z"/>',
 } satisfies Record<string, string>
 
+export const FAVICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">${PATHS.logo}</svg>`
+
 export type IconName = keyof typeof PATHS
 
 export function icon(name: IconName, label?: string): Html {
@@ -72,6 +86,11 @@ export interface Layout {
   title: string
   login?: string | null
   body: Html
+  canonicalUrl?: string
+  noindex?: boolean
+  description?: string
+  jsonLd?: Record<string, unknown>
+  publicUrl?: string
 }
 
 function navLinks(): Html {
@@ -79,7 +98,46 @@ function navLinks(): Html {
     ><a href="${REPO_URL}#set-up">Self-host</a>`
 }
 
-export function layout({ title, login, body }: Layout): Html {
+export function layout({
+  title,
+  login,
+  body,
+  canonicalUrl,
+  noindex = false,
+  description = SITE_DESCRIPTION,
+  jsonLd,
+  publicUrl,
+}: Layout): HtmlPage {
+  const indexing = noindex
+    ? html`<meta name="robots" content="noindex" />`
+    : html`
+        ${canonicalUrl && html`<link rel="canonical" href="${canonicalUrl}" />`}
+        ${
+          canonicalUrl &&
+          publicUrl &&
+          html`
+            <meta property="og:title" content="${title}" />
+            <meta property="og:type" content="website" />
+            <meta property="og:url" content="${canonicalUrl}" />
+            <meta property="og:image" content="${publicUrl}/og/index.png" />
+            <meta property="og:image:width" content="1200" />
+            <meta property="og:image:height" content="630" />
+            <meta property="og:image:alt" content="${title}" />
+            <meta property="og:site_name" content="${SITE_NAME}" />
+            <meta property="og:locale" content="en_US" />
+            <meta property="og:description" content="${description}" />
+            <meta name="twitter:card" content="summary_large_image" />
+            <meta name="twitter:site" content="@conao_3" />
+            <meta name="twitter:creator" content="@conao_3" />
+          `
+        }
+        ${
+          jsonLd &&
+          html`<script type="application/ld+json">
+            ${new Html(JSON.stringify(jsonLd).replaceAll("</", "<\\/"))}
+          </script>`
+        }
+      `
   const user = login
     ? html`<span class="signed muted">${icon("github")} ${login}</span>
         <a class="signed btn" href="/account">Account</a>
@@ -87,16 +145,19 @@ export function layout({ title, login, body }: Layout): Html {
           <button class="btn" type="submit">Sign out</button>
         </form>`
     : html`<a class="btn" href="/signin">${icon("github")}Sign in</a>`
-  return html`<!doctype html>
+  const page = html`<!doctype html>
     <html lang="en">
       <head>
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <title>${title}</title>
-        <meta
-          name="description"
-          content="gh-lookout receives GitHub's workflow_run webhooks and wakes the agents waiting for CI, so they never poll the GitHub API."
-        />
+        <meta name="description" content="${description}" />
+        <meta name="author" content="conao3 (Naoya Yamashita)" />
+        <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+        <meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)" />
+        <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+        <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+        ${indexing}
         <link rel="stylesheet" href="/style.css" />
         <script src="/app.js" defer></script>
       </head>
@@ -134,6 +195,7 @@ export function layout({ title, login, body }: Layout): Html {
         </footer>
       </body>
     </html>`
+  return new HtmlPage(page.value, noindex)
 }
 
 const SECURITY_HEADERS = {
@@ -144,21 +206,32 @@ const SECURITY_HEADERS = {
 }
 
 export function htmlResponse(
-  page: Html,
+  page: HtmlPage,
   status = 200,
   headers: Record<string, string> = {},
 ): Response {
   return new Response(page.value, {
     status,
-    headers: { "Content-Type": "text/html; charset=utf-8", ...SECURITY_HEADERS, ...headers },
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      ...SECURITY_HEADERS,
+      ...headers,
+      ...(page.noindex ? NOINDEX_HEADERS : {}),
+    },
   })
 }
 
-export function asset(body: string, type: string): Response {
+export const NOINDEX_HEADERS = { "X-Robots-Tag": "noindex" }
+
+export function asset(
+  body: string | ArrayBuffer,
+  contentType: string,
+  cacheControl = "public, max-age=300",
+): Response {
   return new Response(body, {
     headers: {
-      "Content-Type": `${type}; charset=utf-8`,
-      "Cache-Control": "public, max-age=300",
+      "Content-Type": contentType,
+      "Cache-Control": cacheControl,
       "X-Content-Type-Options": "nosniff",
     },
   })

@@ -209,7 +209,7 @@ export function accountPage(
   overview: Overview,
   entries: AccountEntry[],
   flash: Flash | null,
-): Html {
+) {
   const delayMinutes = Math.round(usage.delaySeconds / 60)
   const over = usage.count > usage.free
   const subscribed = entries.filter((entry) => entry.version !== null).length
@@ -339,7 +339,7 @@ export function accountPage(
       </div>
     </section>
   </div>`
-  return layout({ title: "Account | gh-lookout relay", login, body })
+  return layout({ title: "Account | gh-lookout relay", login, body, noindex: true })
 }
 
 export function secretPage(
@@ -347,7 +347,7 @@ export function secretPage(
   secret: string,
   endpoint: string | null,
   rotated: boolean,
-): Html {
+) {
   const body = html`<div class="wrap">
     <div class="narrow">
       ${flashBox({
@@ -396,15 +396,10 @@ EOF
       </div>
     </div>
   </div>`
-  return layout({ title: "Save the relay secret | gh-lookout relay", login, body })
+  return layout({ title: "Save the relay secret | gh-lookout relay", login, body, noindex: true })
 }
 
-export function errorPage(
-  login: string | null,
-  title: string,
-  message: string,
-  action: Html,
-): Html {
+export function errorPage(login: string | null, title: string, message: string, action: Html) {
   const body = html`<div class="wrap">
     <div class="errors">
       <div class="box">
@@ -416,5 +411,5 @@ export function errorPage(
       </div>
     </div>
   </div>`
-  return layout({ title: `${title} | gh-lookout relay`, login, body })
+  return layout({ title: `${title} | gh-lookout relay`, login, body, noindex: true })
 }

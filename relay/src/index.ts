@@ -1,6 +1,8 @@
 import { DurableObject } from "cloudflare:workers"
 import * as z from "zod"
 import { SCRIPT, STYLE } from "./assets.ts"
+import appleTouchIcon from "./assets/apple-touch-icon.png"
+import ogIndex from "./assets/og-index.png"
 import {
   InstallationCore,
   type SendResult,
@@ -22,7 +24,7 @@ import {
   listUserInstallations,
   refreshUserToken,
 } from "./github.ts"
-import { INSTALL_URL, asset, html, htmlResponse, icon } from "./html.ts"
+import { FAVICON, INSTALL_URL, NOINDEX_HEADERS, asset, html, htmlResponse, icon } from "./html.ts"
 import {
   type Account,
   type ParsedWorkflowRun,
@@ -35,6 +37,7 @@ import {
   pingMessage,
   verify,
 } from "./lib.ts"
+import { llmsTxt, robotsTxt, sitemapXml } from "./seo.ts"
 import {
   type Session,
   SESSION_SECONDS,
@@ -59,6 +62,10 @@ const SponsorshipEvent = z.object({
 })
 
 const STATE_COOKIE = "lookout_oauth_state"
+const TEXT = "text/plain; charset=utf-8"
+const XML = "application/xml; charset=utf-8"
+const DOCUMENT_CACHE = "public, max-age=3600"
+const IMAGE_CACHE = `${DOCUMENT_CACHE}, stale-while-revalidate=604800`
 
 export interface Env {
   INSTALLATIONS: DurableObjectNamespace<Installation>
@@ -334,7 +341,7 @@ async function sponsorsWebhook(request: Request, env: Env): Promise<Response> {
 }
 
 function redirect(location: string, cookies: string[] = []): Response {
-  const headers = new Headers({ Location: location })
+  const headers = new Headers({ Location: location, ...NOINDEX_HEADERS })
   for (const cookie of cookies) headers.append("Set-Cookie", cookie)
   return new Response(null, { status: 303, headers })
 }
@@ -549,18 +556,28 @@ export default {
     if (request.method !== "GET" && request.method !== "HEAD") {
       return new Response("method not allowed", { status: 405 })
     }
-    if (path === "/style.css") return asset(STYLE, "text/css")
-    if (path === "/app.js") return asset(SCRIPT, "text/javascript")
+    const publicUrl = env.PUBLIC_URL.replace(/\/+$/, "")
+    const free = Number(env.FREE_COMPLETED_PER_WEEK)
+    const delayMinutes = Math.round(Number(env.DELAY_SECONDS) / 60)
+    if (path === "/style.css") return asset(STYLE, "text/css; charset=utf-8")
+    if (path === "/app.js") return asset(SCRIPT, "text/javascript; charset=utf-8")
+    if (path === "/robots.txt") return asset(robotsTxt(publicUrl), TEXT, DOCUMENT_CACHE)
+    if (path === "/sitemap.xml") return asset(sitemapXml(publicUrl), XML, DOCUMENT_CACHE)
+    if (path === "/llms.txt")
+      return asset(llmsTxt(publicUrl, free, delayMinutes), TEXT, DOCUMENT_CACHE)
+    if (path === "/favicon.svg") return asset(FAVICON, "image/svg+xml; charset=utf-8", IMAGE_CACHE)
+    if (path === "/apple-touch-icon.png") return asset(appleTouchIcon, "image/png", IMAGE_CACHE)
+    if (path === "/og/index.png") return asset(ogIndex, "image/png", IMAGE_CACHE)
     if (path === "/setup" || path === "/signin") return signIn(env)
     if (path === "/callback") return callback(request, env)
     const session = await readCookieSession(request, env.SESSION_SECRET, Date.now())
     if (path === "/") {
       return htmlResponse(
-        homePage({
-          free: Number(env.FREE_COMPLETED_PER_WEEK),
-          delayMinutes: Math.round(Number(env.DELAY_SECONDS) / 60),
-          login: session?.login ?? null,
-        }),
+        homePage({ free, delayMinutes, login: session?.login ?? null, publicUrl }),
+        200,
+        {
+          Link: `<${publicUrl}/sitemap.xml>; rel="sitemap"; type="application/xml", <${publicUrl}/llms.txt>; rel="describedby"; type="text/plain"`,
+        },
       )
     }
     if (path === "/account") {

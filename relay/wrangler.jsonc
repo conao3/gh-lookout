@@ -20,6 +20,7 @@
       { "name": "USERS", "class_name": "User" },
     ],
   },
+  "rules": [{ "type": "Data", "globs": ["**/*.png"], "fallthrough": true }],
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["Installation", "Sponsors"] },
     { "tag": "v2", "new_sqlite_classes": ["User"] },

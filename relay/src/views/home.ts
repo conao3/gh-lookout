@@ -1,9 +1,11 @@
-import { type Html, INSTALL_URL, REPO_URL, arrowSvg, html, icon, layout } from "../html.ts"
+import { INSTALL_URL, REPO_URL, SITE_NAME, arrowSvg, html, icon, layout } from "../html.ts"
+import { homeJsonLd } from "../seo.ts"
 
 export interface HomeSettings {
   free: number
   delayMinutes: number
   login: string | null
+  publicUrl: string
 }
 
 const n = (value: number) => value.toLocaleString("en-US")
@@ -12,7 +14,7 @@ export const WATCH_REQUESTS_PER_HOUR = 2 * (3600 / 3)
 
 export const REST_LIMIT = 5000
 
-export function homePage({ free, delayMinutes, login }: HomeSettings): Html {
+export function homePage({ free, delayMinutes, login, publicUrl }: HomeSettings) {
   const body = html` <div class="wrap">
     <section class="hero">
       <div>
@@ -254,5 +256,12 @@ conao3/gh-lookout f5c4255 <span class="g">success</span>
       </div>
     </section>
   </div>`
-  return layout({ title: "gh-lookout relay", login, body })
+  return layout({
+    title: SITE_NAME,
+    login,
+    body,
+    publicUrl,
+    canonicalUrl: `${publicUrl}/`,
+    jsonLd: homeJsonLd(publicUrl),
+  })
 }
