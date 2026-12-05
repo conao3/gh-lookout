@@ -9,6 +9,7 @@ use tokio::net::UnixStream;
 
 use gh_lookout::config::Endpoint;
 use gh_lookout::engine::{CommitState, Engine, Outcome, now};
+use gh_lookout::poll::{PollSchedule, Poller};
 use gh_lookout::server::{self, Request, Response, Secrets};
 use gh_lookout::store::Store;
 use gh_lookout::{catchup, config};
@@ -128,11 +129,20 @@ async fn serve(path: &Path) -> Result<()> {
         &github.api_url,
         github.token_command.clone(),
     ));
-    let engine = Engine::with_workflow_probe(
+    let poller = config.poll.enabled.then(|| {
+        let fetcher = Arc::new(catchup::GithubRunFetcher::new(
+            &github.api_url,
+            github.token_command.clone(),
+        ));
+        Poller::new(fetcher, PollSchedule::from(&config.poll))
+    });
+    let engine = Engine::with_options(
         store,
         config.hooks.clone(),
         config.wait,
         Some(workflow_probe),
+        github.webhook_owners.clone(),
+        poller,
     );
 
     let listener = tokio::net::TcpListener::bind(config.server.listen)
@@ -297,6 +307,7 @@ fn print_states(states: &[CommitState], json: bool) -> Result<()> {
             Outcome::Failed => "failure",
             Outcome::NoCi => "no CI",
             Outcome::Timeout => "timeout",
+            Outcome::ActionRequired => "action required",
         };
         println!(
             "{} {} {}",

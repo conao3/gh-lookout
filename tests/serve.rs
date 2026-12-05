@@ -1,9 +1,14 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::Router;
+use axum::extract::Query;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use gh_lookout::signature;
 
@@ -447,4 +452,300 @@ async fn relayed_runs_are_taken_in_with_the_relay_secret() {
         .await
         .unwrap();
     assert_eq!(unsigned.status().as_u16(), 401);
+}
+
+#[derive(serde::Deserialize)]
+struct RunsQuery {
+    head_sha: Option<String>,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_repo_polls_with_etag_304_over_socket_and_http_api() {
+    const EXT_REPO: &str = "clojure-lsp/clojure-lsp";
+    const EXT_SHA: &str = "2ecf241d0fdca9adb31923d02902da636c560f1d";
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let api_port = free_port();
+
+    let ext_polls = Arc::new(AtomicUsize::new(0));
+    let not_modified = Arc::new(AtomicUsize::new(0));
+    let webhook_repo_polls = Arc::new(AtomicUsize::new(0));
+
+    let ext_polls_h = Arc::clone(&ext_polls);
+    let not_modified_h = Arc::clone(&not_modified);
+    let webhook_repo_polls_h = Arc::clone(&webhook_repo_polls);
+
+    let fake_api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", fake_api.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            "/repos/clojure-lsp/clojure-lsp/actions/workflows",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "workflows": [{ "path": ".github/workflows/ci.yml", "state": "active" }]
+                }))
+            }),
+        )
+        .route(
+            "/repos/clojure-lsp/clojure-lsp/commits/{sha}",
+            get(|| async { EXT_SHA }),
+        )
+        .route(
+            "/repos/clojure-lsp/clojure-lsp/actions/runs",
+            get(move |headers: HeaderMap, Query(q): Query<RunsQuery>| {
+                let ext_polls = Arc::clone(&ext_polls_h);
+                let not_modified = Arc::clone(&not_modified_h);
+                async move {
+                    assert_eq!(q.head_sha.as_deref(), Some(EXT_SHA));
+                    let call = ext_polls.fetch_add(1, Ordering::SeqCst) + 1;
+                    let inm = headers
+                        .get("if-none-match")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    if call == 1 {
+                        let mut resp = axum::Json(serde_json::json!({
+                            "workflow_runs": [{
+                                "id": 9001, "run_attempt": 1, "name": "CI", "head_branch": "main",
+                                "head_sha": EXT_SHA, "event": "pull_request",
+                                "status": "in_progress", "conclusion": null,
+                                "html_url": format!("https://github.com/{EXT_REPO}/actions/runs/9001"),
+                                "updated_at": "2026-12-05T10:00:00Z"
+                            }]
+                        }))
+                        .into_response();
+                        resp.headers_mut()
+                            .insert("etag", "W/\"ext-v1\"".parse().unwrap());
+                        return resp;
+                    }
+                    assert_eq!(inm.as_deref(), Some("W/\"ext-v1\""));
+                    if call == 2 {
+                        not_modified.fetch_add(1, Ordering::SeqCst);
+                        return StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    let mut resp = axum::Json(serde_json::json!({
+                        "workflow_runs": [{
+                            "id": 9001, "run_attempt": 1, "name": "CI", "head_branch": "main",
+                            "head_sha": EXT_SHA, "event": "pull_request",
+                            "status": "completed", "conclusion": "success",
+                            "html_url": format!("https://github.com/{EXT_REPO}/actions/runs/9001"),
+                            "updated_at": "2026-12-05T10:01:00Z"
+                        }]
+                    }))
+                    .into_response();
+                    resp.headers_mut()
+                        .insert("etag", "W/\"ext-v2\"".parse().unwrap());
+                    resp
+                }
+            }),
+        )
+        .route(
+            "/repos/conao3/example/actions/runs",
+            get(move || {
+                let counter = Arc::clone(&webhook_repo_polls_h);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({ "workflow_runs": [] }))
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(fake_api, app).await });
+
+    write_config_with(
+        dir.path(),
+        port,
+        &api_url,
+        &format!("api_listen = \"127.0.0.1:{api_port}\""),
+    );
+    let config = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    let config = config.replace(
+        "token_command = [\"echo\", \"test-token\"]",
+        "token_command = [\"echo\", \"test-token\"]\nwebhook_owners = [\"conao3\"]",
+    );
+    std::fs::write(
+        dir.path().join("config.toml"),
+        format!("{config}\n[poll]\ninitial_interval_seconds = 1\nmax_interval_seconds = 2\n"),
+    )
+    .unwrap();
+
+    let daemon = start(dir.path(), port);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::net::TcpStream::connect(("127.0.0.1", api_port)).is_err() {
+        assert!(Instant::now() < deadline, "the HTTP API did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let client_cfg = dir.path().join("client.toml");
+    std::fs::write(
+        &client_cfg,
+        format!("[client]\nurl = \"http://127.0.0.1:{api_port}\"\n"),
+    )
+    .unwrap();
+
+    // Two concurrent waiters (Unix socket + HTTP API) share one singleflight poller.
+    let socket_cfg = daemon.dir.join("config.toml");
+    let http_cfg = client_cfg.clone();
+    let t_socket = std::thread::spawn(move || {
+        let out = Command::new(env!("CARGO_BIN_EXE_gh-lookout"))
+            .args(["--config", &socket_cfg.to_string_lossy()])
+            .args(["wait", EXT_REPO, &EXT_SHA[..7], "--timeout", "15"])
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    });
+    let t_http = std::thread::spawn(move || {
+        let out = Command::new(env!("CARGO_BIN_EXE_gh-lookout"))
+            .args(["--config", &http_cfg.to_string_lossy()])
+            .args(["wait", EXT_REPO, &EXT_SHA[..7], "--timeout", "15"])
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    });
+
+    let (code_s, out_s) = t_socket.join().unwrap();
+    let (code_h, out_h) = t_http.join().unwrap();
+    assert_eq!(code_s, 0, "{out_s}");
+    assert_eq!(code_h, 0, "{out_h}");
+    assert!(out_s.contains("success"), "{out_s}");
+    assert!(out_h.contains("success"), "{out_h}");
+    assert!(
+        not_modified.load(Ordering::SeqCst) >= 1,
+        "expected ETag 304 Not Modified"
+    );
+    let total_ext_polls = ext_polls.load(Ordering::SeqCst);
+    assert!(
+        total_ext_polls <= 4,
+        "expected singleflight to keep polls bounded, saw {total_ext_polls}"
+    );
+
+    // Webhook-managed owner must never trigger fallback polling on /actions/runs.
+    assert_eq!(
+        deliver(
+            &daemon,
+            "w1",
+            &payload("completed", Some("success"), "CI", 11),
+            SECRET
+        )
+        .await,
+        202
+    );
+    let (code_w, out_w) = cli(&daemon, &["wait", REPO, SHA, "--timeout", "10"]);
+    assert_eq!(code_w, 0, "{out_w}");
+    assert_eq!(webhook_repo_polls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_repo_action_required_exits_5_and_socket_disconnect_stops_polling() {
+    const EXT_REPO: &str = "clojure-lsp/clojure-lsp";
+    const BLOCKED_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const RUNNING_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let running_polls = Arc::new(AtomicUsize::new(0));
+    let running_polls_h = Arc::clone(&running_polls);
+
+    let fake_api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", fake_api.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            "/repos/clojure-lsp/clojure-lsp/actions/workflows",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "workflows": [{ "path": ".github/workflows/ci.yml", "state": "active" }]
+                }))
+            }),
+        )
+        .route(
+            "/repos/clojure-lsp/clojure-lsp/actions/runs",
+            get(move |Query(q): Query<RunsQuery>| {
+                let running_polls = Arc::clone(&running_polls_h);
+                async move {
+                    match q.head_sha.as_deref() {
+                        Some(BLOCKED_SHA) => axum::Json(serde_json::json!({
+                            "workflow_runs": [{
+                                "id": 7001, "run_attempt": 1, "name": "CI", "head_branch": "fork-pr",
+                                "head_sha": BLOCKED_SHA, "event": "pull_request",
+                                "status": "action_required", "conclusion": null,
+                                "html_url": format!("https://github.com/{EXT_REPO}/actions/runs/7001"),
+                                "updated_at": "2026-12-05T10:00:00Z"
+                            }]
+                        }))
+                        .into_response(),
+                        Some(RUNNING_SHA) => {
+                            running_polls.fetch_add(1, Ordering::SeqCst);
+                            axum::Json(serde_json::json!({
+                                "workflow_runs": [{
+                                    "id": 7002, "run_attempt": 1, "name": "CI", "head_branch": "fork-pr",
+                                    "head_sha": RUNNING_SHA, "event": "pull_request",
+                                    "status": "in_progress", "conclusion": null,
+                                    "html_url": format!("https://github.com/{EXT_REPO}/actions/runs/7002"),
+                                    "updated_at": "2026-12-05T10:00:00Z"
+                                }]
+                            }))
+                            .into_response()
+                        }
+                        _ => Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    }
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(fake_api, app).await });
+
+    write_config(dir.path(), port, &api_url);
+    let config = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        format!("{config}\n[poll]\ninitial_interval_seconds = 1\nmax_interval_seconds = 1\n"),
+    )
+    .unwrap();
+    let daemon = start(dir.path(), port);
+
+    let (code, out) = cli(&daemon, &["wait", EXT_REPO, BLOCKED_SHA, "--timeout", "10"]);
+    assert_eq!(code, 5, "{out}");
+    assert!(out.contains("action required"), "{out}");
+
+    let (code_json, out_json) = cli(
+        &daemon,
+        &["wait", EXT_REPO, BLOCKED_SHA, "--timeout", "10", "--json"],
+    );
+    assert_eq!(code_json, 5, "{out_json}");
+    assert!(out_json.contains("\"action_required\""), "{out_json}");
+
+    // Start a waiting CLI over Unix socket, let it poll once, then kill it and verify polling stops.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gh-lookout"))
+        .args([
+            "--config",
+            &daemon.dir.join("config.toml").to_string_lossy(),
+        ])
+        .args(["wait", EXT_REPO, RUNNING_SHA, "--timeout", "30"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let wait_poll = Instant::now() + Duration::from_secs(5);
+    while running_polls.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < wait_poll, "poller did not start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let count_after_kill = running_polls.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert_eq!(
+        running_polls.load(Ordering::SeqCst),
+        count_after_kill,
+        "polling must stop after the last client disconnects"
+    );
 }

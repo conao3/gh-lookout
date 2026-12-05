@@ -10,7 +10,8 @@ use tokio::sync::Notify;
 
 use crate::config::{Hook, HookEvent, WaitConfig};
 use crate::model::{self, Verdict};
-use crate::store::{RunRecord, Store};
+use crate::poll::{PollGuard, Poller};
+use crate::store::{RunRecord, Store, repo_owner};
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -27,6 +28,7 @@ pub enum Outcome {
     Failed,
     NoCi,
     Timeout,
+    ActionRequired,
 }
 
 impl Outcome {
@@ -36,6 +38,7 @@ impl Outcome {
             Outcome::Failed => 1,
             Outcome::Timeout | Outcome::Pending => 2,
             Outcome::NoCi => 3,
+            Outcome::ActionRequired => 5,
         }
     }
 }
@@ -47,6 +50,7 @@ impl From<Verdict> for Outcome {
             Verdict::Succeeded => Outcome::Succeeded,
             Verdict::Failed => Outcome::Failed,
             Verdict::NoCi => Outcome::NoCi,
+            Verdict::ActionRequired => Outcome::ActionRequired,
         }
     }
 }
@@ -77,6 +81,8 @@ pub struct Engine {
     pub notice: std::sync::Mutex<Option<String>>,
     workflow_probe: Option<Arc<dyn WorkflowProbe>>,
     active_workflows_cache: std::sync::Mutex<BTreeMap<String, u64>>,
+    webhook_owners: Vec<String>,
+    poller: Option<Arc<Poller>>,
 }
 
 /// The attempts that count: the highest attempt of each run id.
@@ -112,6 +118,22 @@ impl Engine {
         wait: WaitConfig,
         workflow_probe: Option<Arc<dyn WorkflowProbe>>,
     ) -> Arc<Self> {
+        Self::with_options(store, hooks, wait, workflow_probe, Vec::new(), None)
+    }
+
+    pub fn with_options(
+        store: Store,
+        hooks: Vec<Hook>,
+        wait: WaitConfig,
+        workflow_probe: Option<Arc<dyn WorkflowProbe>>,
+        webhook_owners: Vec<String>,
+        poller: Option<Arc<Poller>>,
+    ) -> Arc<Self> {
+        let webhook_owners = webhook_owners
+            .into_iter()
+            .map(|owner| owner.trim().to_ascii_lowercase())
+            .filter(|owner| !owner.is_empty())
+            .collect();
         Arc::new(Self {
             store,
             hooks,
@@ -120,7 +142,48 @@ impl Engine {
             notice: std::sync::Mutex::new(None),
             workflow_probe,
             active_workflows_cache: std::sync::Mutex::new(BTreeMap::new()),
+            webhook_owners,
+            poller,
         })
+    }
+
+    pub fn record_webhook_repo(&self, repo: &str) -> Result<()> {
+        if let Some(owner) = repo_owner(repo) {
+            self.store.record_webhook_owner(owner, now())?;
+        }
+        Ok(())
+    }
+
+    pub fn is_webhook_repo(&self, repo: &str) -> Result<bool> {
+        let Some(owner) = repo_owner(repo) else {
+            return Ok(false);
+        };
+        if self
+            .webhook_owners
+            .iter()
+            .any(|configured| configured.eq_ignore_ascii_case(owner))
+        {
+            return Ok(true);
+        }
+        self.store.has_webhook_owner(owner)
+    }
+
+    pub fn ensure_polling(self: &Arc<Self>, repo: &str, sha: &str) -> Option<PollGuard> {
+        if self.is_webhook_repo(repo).unwrap_or(false) {
+            return None;
+        }
+        self.poller
+            .as_ref()
+            .map(|poller| poller.subscribe(Arc::clone(self), repo, sha))
+    }
+
+    pub async fn refresh_external_once(self: &Arc<Self>, repo: &str, sha: &str) {
+        if self.is_webhook_repo(repo).unwrap_or(false) {
+            return;
+        }
+        if let Some(poller) = &self.poller {
+            poller.refresh_once(self, repo, sha).await;
+        }
     }
 
     pub async fn repo_has_no_ci(&self, repo: &str) -> bool {
@@ -166,6 +229,7 @@ impl Engine {
                 attempt: run.run_attempt.into(),
                 completed: run.completed(),
                 passed: passed(run),
+                action_required: run.action_required(),
             })
             .collect();
         let verdict = model::verdict(
@@ -186,11 +250,12 @@ impl Engine {
         })
     }
 
-    /// Take in one run from a webhook, the relay, or the catch-up.
-    pub async fn ingest(self: &Arc<Self>, run: RunRecord) -> Result<()> {
+    /// Take in one run from a webhook, the relay, catch-up, or fallback polling.
+    /// Return true when the stored row changed.
+    pub async fn ingest(self: &Arc<Self>, run: RunRecord) -> Result<bool> {
         let received = now();
         if !self.store.upsert_run(&run, received)? {
-            return Ok(());
+            return Ok(false);
         }
         self.store
             .set_meta("last_received_at", &received.to_string())?;
@@ -212,7 +277,7 @@ impl Engine {
                 engine.changed.notify_waiters();
             });
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Run the commit_completed hooks once per outcome of a commit.
@@ -356,5 +421,64 @@ mod tests {
         let engine = engine();
         assert_eq!(outcome(&engine, 1000, 1100), Outcome::Pending);
         assert_eq!(outcome(&engine, 1000, 1120), Outcome::NoCi);
+    }
+
+    #[test]
+    fn action_required_returns_immediately_for_status_or_conclusion() {
+        let engine = engine();
+        engine
+            .store
+            .upsert_run(&run(1, 1, "action_required", None), 100)
+            .unwrap();
+        assert_eq!(outcome(&engine, 100, 100), Outcome::ActionRequired);
+        assert_eq!(Outcome::ActionRequired.exit_code(), 5);
+
+        // A sibling workflow still running keeps the commit pending until it finishes.
+        engine
+            .store
+            .upsert_run(&run(2, 1, "in_progress", None), 100)
+            .unwrap();
+        assert_eq!(outcome(&engine, 100, 105), Outcome::Pending);
+
+        engine
+            .store
+            .upsert_run(&run(2, 1, "completed", Some("success")), 110)
+            .unwrap();
+        assert_eq!(outcome(&engine, 100, 110), Outcome::ActionRequired);
+
+        // Completed with conclusion = action_required also yields ActionRequired.
+        engine
+            .store
+            .upsert_run(&run(1, 1, "completed", Some("action_required")), 115)
+            .unwrap();
+        assert_eq!(outcome(&engine, 100, 115), Outcome::ActionRequired);
+
+        // A later approved attempt replaces the blocked attempt and succeeds after settle.
+        engine
+            .store
+            .upsert_run(&run(1, 2, "completed", Some("success")), 120)
+            .unwrap();
+        assert_eq!(outcome(&engine, 100, 125), Outcome::Pending);
+        assert_eq!(outcome(&engine, 100, 150), Outcome::Succeeded);
+    }
+
+    #[test]
+    fn webhook_repo_matches_config_or_recorded_history() {
+        let engine = Engine::with_options(
+            Store::in_memory().unwrap(),
+            Vec::new(),
+            WaitConfig::default(),
+            None,
+            vec!["Conao3".into()],
+            None,
+        );
+        assert!(engine.is_webhook_repo("conao3/gh-lookout").unwrap());
+        assert!(engine.is_webhook_repo("CONAO3/other").unwrap());
+        assert!(!engine.is_webhook_repo("sancode-org/app").unwrap());
+        assert!(!engine.is_webhook_repo("clojure-lsp/clojure-lsp").unwrap());
+
+        engine.record_webhook_repo("sancode-org/app").unwrap();
+        assert!(engine.is_webhook_repo("sancode-org/another").unwrap());
+        assert!(!engine.is_webhook_repo("clojure-lsp/clojure-lsp").unwrap());
     }
 }

@@ -26,6 +26,16 @@ impl RunRecord {
     pub fn completed(&self) -> bool {
         self.status == "completed"
     }
+
+    pub fn action_required(&self) -> bool {
+        self.status == "action_required" || self.conclusion.as_deref() == Some("action_required")
+    }
+}
+
+pub fn repo_owner(repo: &str) -> Option<&str> {
+    repo.split_once('/')
+        .map(|(owner, _)| owner)
+        .filter(|owner| !owner.is_empty())
 }
 
 pub struct Store {
@@ -52,7 +62,10 @@ create index if not exists runs_sha on runs (repo, head_sha);
 create table if not exists deliveries (id text primary key, received_at integer not null);
 create table if not exists announced (repo text not null, head_sha text not null, fingerprint text not null, primary key (repo, head_sha));
 create table if not exists meta (key text primary key, value text not null);
+create table if not exists webhook_owners (owner text primary key, last_received_at integer not null);
 ";
+
+const WEBHOOK_OWNERS_BACKFILLED: &str = "webhook_owners_backfilled";
 
 const STATUS_RANK: &str =
     "case status when 'completed' then 2 when 'in_progress' then 1 else 0 end";
@@ -72,9 +85,55 @@ impl Store {
     fn from_connection(conn: Connection) -> Result<Self> {
         conn.execute_batch("pragma journal_mode = wal;")?;
         conn.execute_batch(SCHEMA)?;
+        let backfilled: Option<String> = conn
+            .query_row(
+                "select value from meta where key = ?1",
+                params![WEBHOOK_OWNERS_BACKFILLED],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if backfilled.is_none() {
+            conn.execute_batch(
+                "insert or ignore into webhook_owners (owner, last_received_at)
+                 select lower(substr(repo, 1, instr(repo, '/') - 1)), max(received_at)
+                 from runs
+                 where instr(repo, '/') > 1
+                 group by lower(substr(repo, 1, instr(repo, '/') - 1));",
+            )?;
+            conn.execute(
+                "insert into meta (key, value) values (?1, '1') on conflict (key) do update set value = excluded.value",
+                params![WEBHOOK_OWNERS_BACKFILLED],
+            )?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    /// Record that an owner has delivered a webhook directly or through the relay.
+    pub fn record_webhook_owner(&self, owner: &str, now: u64) -> Result<()> {
+        let owner = owner.to_ascii_lowercase();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "insert into webhook_owners (owner, last_received_at) values (?1, ?2)
+             on conflict (owner) do update set last_received_at = max(webhook_owners.last_received_at, excluded.last_received_at)",
+            params![owner, now as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Return true when a webhook has been received for `owner`.
+    pub fn has_webhook_owner(&self, owner: &str) -> Result<bool> {
+        let owner = owner.to_ascii_lowercase();
+        let conn = self.conn.lock().unwrap();
+        let found: Option<i64> = conn
+            .query_row(
+                "select 1 from webhook_owners where owner = ?1",
+                params![owner],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
     }
 
     /// Record a delivery id; return false when it was seen before.
@@ -275,5 +334,72 @@ mod tests {
         assert!(store.announce("conao3/x", "abc", "success").unwrap());
         assert!(!store.announce("conao3/x", "abc", "success").unwrap());
         assert!(store.announce("conao3/x", "abc", "failure").unwrap());
+    }
+
+    #[test]
+    fn webhook_owners_are_recorded_case_insensitively() {
+        let store = Store::in_memory().unwrap();
+        assert!(!store.has_webhook_owner("conao3").unwrap());
+        store.record_webhook_owner("Conao3", 10).unwrap();
+        assert!(store.has_webhook_owner("conao3").unwrap());
+        assert!(store.has_webhook_owner("CONAO3").unwrap());
+        assert!(!store.has_webhook_owner("clojure-lsp").unwrap());
+    }
+
+    #[test]
+    fn backfills_webhook_owners_from_existing_runs_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "create table runs (
+                   repo text not null,
+                   run_id integer not null,
+                   run_attempt integer not null,
+                   head_sha text not null,
+                   head_branch text not null,
+                   workflow text not null,
+                   event text not null,
+                   status text not null,
+                   conclusion text,
+                   html_url text not null,
+                   updated_at integer not null,
+                   received_at integer not null,
+                   primary key (repo, run_id, run_attempt)
+                 );
+                 insert into runs values
+                   ('Conao3/gh-lookout', 1, 1, 'abcdef0', 'master', 'CI', 'push', 'completed', 'success', 'https://example/1', 10, 100),
+                   ('sancode-org/app', 2, 1, 'abcdef0', 'main', 'CI', 'push', 'completed', 'success', 'https://example/2', 20, 200);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert!(store.has_webhook_owner("conao3").unwrap());
+        assert!(store.has_webhook_owner("sancode-org").unwrap());
+        assert!(!store.has_webhook_owner("clojure-lsp").unwrap());
+
+        let mut external = run("completed", 1, 30);
+        external.repo = "clojure-lsp/clojure-lsp".into();
+        store.upsert_run(&external, 300).unwrap();
+        drop(store);
+
+        let reopened = Store::open(&path).unwrap();
+        assert!(reopened.has_webhook_owner("conao3").unwrap());
+        assert!(!reopened.has_webhook_owner("clojure-lsp").unwrap());
+    }
+
+    #[test]
+    fn action_required_matches_status_or_conclusion() {
+        let mut by_status = run("action_required", 1, 10);
+        by_status.conclusion = None;
+        assert!(by_status.action_required());
+
+        let mut by_conclusion = run("completed", 1, 10);
+        by_conclusion.conclusion = Some("action_required".into());
+        assert!(by_conclusion.action_required());
+
+        let normal = run("in_progress", 1, 10);
+        assert!(!normal.action_required());
     }
 }

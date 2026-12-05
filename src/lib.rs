@@ -4,6 +4,7 @@ pub mod engine;
 pub mod github;
 pub mod hooks;
 pub mod model;
+pub mod poll;
 pub mod server;
 pub mod signature;
 pub mod store;

@@ -26,17 +26,19 @@ pub(crate) unsafe fn l_model_verdict(
     let mut x_8: u8 = 0;
     let mut x_9: u8 = 0;
     let mut x_10: u8 = 0;
-    let mut x_11: Obj = rt::lean_box(0);
-    let mut x_12: u8 = 0;
+    let mut x_11: u8 = 0;
+    let mut x_12: Obj = rt::lean_box(0);
     let mut x_13: u8 = 0;
     let mut x_14: u8 = 0;
     let mut x_15: u8 = 0;
     let mut x_16: u8 = 0;
     let mut x_17: u8 = 0;
-    let mut x_18: Obj = rt::lean_box(0);
+    let mut x_18: u8 = 0;
     let mut x_19: u8 = 0;
-    let mut x_20: u8 = 0;
+    let mut x_20: Obj = rt::lean_box(0);
     let mut x_21: u8 = 0;
+    let mut x_22: u8 = 0;
+    let mut x_23: u8 = 0;
     x_7 = l_model_latest(x_1);
     x_8 = l_List_isEmpty___redArg(x_7);
     match x_8 as u32 {
@@ -50,37 +52,48 @@ pub(crate) unsafe fn l_model_verdict(
                 }
                 1 => match x_8 as u32 {
                     0 => {
-                        x_11 = rt::lean_nat_add(x_4, x_5);
-                        x_12 = rt::lean_nat_dec_lt(x_2, x_11);
-                        rt::lean_dec(x_11);
-                        match x_12 as u32 {
+                        x_11 = l_List_any___at___00model_verdict_spec__1(x_7);
+                        match x_11 as u32 {
                             0 => {
-                                x_13 = l_List_all___at___00model_verdict_spec__1(x_7);
-                                rt::lean_dec(x_7);
+                                x_12 = rt::lean_nat_add(x_4, x_5);
+                                x_13 = rt::lean_nat_dec_lt(x_2, x_12);
+                                rt::lean_dec(x_12);
                                 match x_13 as u32 {
                                     0 => {
-                                        x_14 = 2u8;
-                                        return x_14;
+                                        x_14 = l_List_all___at___00model_verdict_spec__2(x_7);
+                                        rt::lean_dec(x_7);
+                                        match x_14 as u32 {
+                                            0 => {
+                                                x_15 = 2u8;
+                                                return x_15;
+                                            }
+                                            1 => {
+                                                x_16 = 1u8;
+                                                return x_16;
+                                            }
+                                            _ => rt::lean_internal_panic_unreachable(),
+                                        }
                                     }
                                     1 => {
-                                        x_15 = 1u8;
-                                        return x_15;
+                                        rt::lean_dec(x_7);
+                                        x_17 = 0u8;
+                                        return x_17;
                                     }
                                     _ => rt::lean_internal_panic_unreachable(),
                                 }
                             }
                             1 => {
                                 rt::lean_dec(x_7);
-                                x_16 = 0u8;
-                                return x_16;
+                                x_18 = 4u8;
+                                return x_18;
                             }
                             _ => rt::lean_internal_panic_unreachable(),
                         }
                     }
                     1 => {
                         rt::lean_dec(x_7);
-                        x_17 = 0u8;
-                        return x_17;
+                        x_19 = 0u8;
+                        return x_19;
                     }
                     _ => rt::lean_internal_panic_unreachable(),
                 },
@@ -89,17 +102,17 @@ pub(crate) unsafe fn l_model_verdict(
         }
         1 => {
             rt::lean_dec(x_7);
-            x_18 = rt::lean_nat_add(x_3, x_6);
-            x_19 = rt::lean_nat_dec_le(x_18, x_2);
-            rt::lean_dec(x_18);
-            match x_19 as u32 {
+            x_20 = rt::lean_nat_add(x_3, x_6);
+            x_21 = rt::lean_nat_dec_le(x_20, x_2);
+            rt::lean_dec(x_20);
+            match x_21 as u32 {
                 0 => {
-                    x_20 = 0u8;
-                    return x_20;
+                    x_22 = 0u8;
+                    return x_22;
                 }
                 1 => {
-                    x_21 = 3u8;
-                    return x_21;
+                    x_23 = 3u8;
+                    return x_23;
                 }
                 _ => rt::lean_internal_panic_unreachable(),
             }
@@ -492,8 +505,11 @@ pub(crate) unsafe fn l_List_all___at___00model_verdict_spec__0(mut x_1: Obj) -> 
     let mut x_2: u8 = 0;
     let mut x_3: Obj = rt::lean_box(0);
     let mut x_4: u8 = 0;
-    let mut x_5: Obj = rt::lean_box(0);
-    let mut x_6: u8 = 0;
+    let mut x_5: u8 = 0;
+    let mut x_6: Obj = rt::lean_box(0);
+    let mut x_7: u8 = 0;
+    let mut x_8: Obj = rt::lean_box(0);
+    let mut x_9: u8 = 0;
     let mut __blk: u32 = 0;
     'body: loop {
         match __blk {
@@ -508,12 +524,30 @@ pub(crate) unsafe fn l_List_all___at___00model_verdict_spec__0(mut x_1: Obj) -> 
                         rt::lean_ctor_get_uint8(x_3, 2 * core::mem::size_of::<usize>() as u32 + 0);
                     match x_4 as u32 {
                         0 => {
-                            return x_4;
+                            x_5 = rt::lean_ctor_get_uint8(
+                                x_3,
+                                2 * core::mem::size_of::<usize>() as u32 + 2,
+                            );
+                            match x_5 as u32 {
+                                0 => {
+                                    return x_5;
+                                }
+                                1 => {
+                                    x_6 = rt::lean_ctor_get(x_1, 1);
+                                    {
+                                        let t_0 = x_6;
+                                        x_1 = t_0;
+                                    }
+                                    __blk = 0;
+                                    continue 'body;
+                                }
+                                _ => rt::lean_internal_panic_unreachable(),
+                            }
                         }
                         1 => {
-                            x_5 = rt::lean_ctor_get(x_1, 1);
+                            x_8 = rt::lean_ctor_get(x_1, 1);
                             {
-                                let t_0 = x_5;
+                                let t_0 = x_8;
                                 x_1 = t_0;
                             }
                             __blk = 0;
@@ -539,7 +573,58 @@ pub(crate) unsafe fn l_List_all___at___00model_verdict_spec__0(mut x_1: Obj) -> 
     unused_unsafe,
     clippy::all
 )]
-pub(crate) unsafe fn l_List_all___at___00model_verdict_spec__1(mut x_1: Obj) -> u8 {
+pub(crate) unsafe fn l_List_any___at___00model_verdict_spec__1(mut x_1: Obj) -> u8 {
+    let mut x_2: u8 = 0;
+    let mut x_3: Obj = rt::lean_box(0);
+    let mut x_4: u8 = 0;
+    let mut x_5: Obj = rt::lean_box(0);
+    let mut x_6: u8 = 0;
+    let mut __blk: u32 = 0;
+    'body: loop {
+        match __blk {
+            0 => match rt::lean_obj_tag(x_1) {
+                0 => {
+                    x_2 = 0u8;
+                    return x_2;
+                }
+                1 => {
+                    x_3 = rt::lean_ctor_get(x_1, 0);
+                    x_4 =
+                        rt::lean_ctor_get_uint8(x_3, 2 * core::mem::size_of::<usize>() as u32 + 2);
+                    match x_4 as u32 {
+                        0 => {
+                            x_5 = rt::lean_ctor_get(x_1, 1);
+                            {
+                                let t_0 = x_5;
+                                x_1 = t_0;
+                            }
+                            __blk = 0;
+                            continue 'body;
+                        }
+                        1 => {
+                            return x_4;
+                        }
+                        _ => rt::lean_internal_panic_unreachable(),
+                    }
+                }
+                _ => rt::lean_internal_panic_unreachable(),
+            },
+            _ => rt::lean_internal_panic_unreachable(),
+        }
+    }
+}
+
+#[allow(
+    dead_code,
+    non_snake_case,
+    unused_mut,
+    unused_assignments,
+    unused_variables,
+    unreachable_code,
+    unused_unsafe,
+    clippy::all
+)]
+pub(crate) unsafe fn l_List_all___at___00model_verdict_spec__2(mut x_1: Obj) -> u8 {
     let mut x_2: u8 = 0;
     let mut x_3: Obj = rt::lean_box(0);
     let mut x_4: u8 = 0;
@@ -1194,6 +1279,7 @@ pub struct Run {
     pub attempt: rt::Nat,
     pub completed: bool,
     pub passed: bool,
+    pub action_required: bool,
 }
 impl rt::ToLean for Run {
     unsafe fn to_lean(self) -> Obj {
@@ -1202,13 +1288,15 @@ impl rt::ToLean for Run {
             attempt: f1,
             completed: f2,
             passed: f3,
+            action_required: f4,
         } = self;
         {
-            let o = rt::lean_alloc_ctor(0, 2, 0 * core::mem::size_of::<usize>() as u32 + 2);
+            let o = rt::lean_alloc_ctor(0, 2, 0 * core::mem::size_of::<usize>() as u32 + 3);
             rt::lean_ctor_set(o, 0, rt::ToLean::to_lean(f0));
             rt::lean_ctor_set(o, 1, rt::ToLean::to_lean(f1));
             rt::lean_ctor_set_uint8(o, 2 * core::mem::size_of::<usize>() as u32 + 0, (f2) as u8);
             rt::lean_ctor_set_uint8(o, 2 * core::mem::size_of::<usize>() as u32 + 1, (f3) as u8);
+            rt::lean_ctor_set_uint8(o, 2 * core::mem::size_of::<usize>() as u32 + 2, (f4) as u8);
             o
         }
     }
@@ -1221,6 +1309,10 @@ impl rt::FromLean for Run {
             completed: (rt::lean_ctor_get_uint8(o, 2 * core::mem::size_of::<usize>() as u32 + 0))
                 != 0,
             passed: (rt::lean_ctor_get_uint8(o, 2 * core::mem::size_of::<usize>() as u32 + 1)) != 0,
+            action_required: (rt::lean_ctor_get_uint8(
+                o,
+                2 * core::mem::size_of::<usize>() as u32 + 2,
+            )) != 0,
         }
     }
 }
@@ -1232,6 +1324,7 @@ pub enum Verdict {
     Succeeded = 1,
     Failed = 2,
     NoCi = 3,
+    ActionRequired = 4,
 }
 impl Verdict {
     #[doc(hidden)]
@@ -1241,6 +1334,7 @@ impl Verdict {
             1 => Verdict::Succeeded,
             2 => Verdict::Failed,
             3 => Verdict::NoCi,
+            4 => Verdict::ActionRequired,
             _ => unreachable!(),
         }
     }

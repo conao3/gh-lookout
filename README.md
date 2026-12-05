@@ -29,7 +29,7 @@ Agents that wait for CI with `gh run watch` use up your GitHub API limit. `gh ru
 
 gh-lookout lets GitHub tell you instead. One daemon (`gh lookout serve`) receives the `workflow_run` webhooks of a GitHub App, keeps the CI state of each commit, and runs the commands you configure. Agents wait on the daemon with `gh lookout wait`, so waiting makes no GitHub API requests.
 
-The daemon calls the GitHub API only when it starts: it fetches the workflow runs that finished while it was stopped.
+The daemon calls the GitHub API on startup (to fetch workflow runs that finished while it was stopped) and as an automatic fallback when `gh lookout wait` targets a repository without the GitHub App installed (for example, an external OSS repository). Fallback polling runs at most one poller per `(repo, sha)` across all waiting clients, uses `ETag` / `If-None-Match` (`304 Not Modified`) with exponential backoff (`15s → 30s → 60s`), and stops as soon as all waiters finish or disconnect. Repositories under webhook-managed owners (configured via `github.webhook_owners` or learned from received webhooks) continue waiting on webhooks without polling.
 
 The `gh-` prefix makes it a GitHub CLI extension, and `lookout` names the watcher that receives webhooks once and wakes waiting agents, so commands read as `gh lookout serve` and `gh lookout wait`.
 
@@ -86,11 +86,17 @@ listen = "127.0.0.1:8765"                      # where GitHub's webhooks arrive 
 
 [github]
 webhook_secret_file = "/run/secrets/gh-lookout-webhook-secret"
-# token_command = ["gh", "auth", "token"]      # token for the catch-up at startup
+# token_command = ["gh", "auth", "token"]      # token for startup catch-up and external fallback polling
+# webhook_owners = ["conao3", "sancode-org"]   # owners that receive webhooks (also learned automatically from deliveries)
 
 [wait]
 # settle_seconds = 30   # a commit is done when no run started for this long after the last one finished
 # no_ci_seconds = 120   # a commit with no run at all after this long has no CI
+
+[poll]
+# enabled = true                # fall back to polling for repos without webhook coverage
+# initial_interval_seconds = 15 # initial interval before exponential backoff
+# max_interval_seconds = 60     # maximum backoff interval
 
 [[hook]]
 when = { event = "commit_completed" }
@@ -131,7 +137,7 @@ gh lookout status
 gh lookout status conao3/gh-lookout
 ```
 
-`gh lookout wait` exits with 0 when every workflow run of the commit succeeded, 1 when one failed, 2 on timeout (`--timeout`, 1800 seconds by default), and 3 when the commit has no CI. `--json` prints the runs as JSON.
+`gh lookout wait` exits with 0 when every workflow run of the commit succeeded, 1 when one failed, 2 on timeout (`--timeout`, 1800 seconds by default), 3 when the commit has no CI, 4 on error, and 5 when a workflow run is waiting for maintainer approval (`action_required`). `--json` prints the runs as JSON.
 
 ## Development
 

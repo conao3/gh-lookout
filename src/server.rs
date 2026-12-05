@@ -77,6 +77,10 @@ async fn github_webhook(
     }
     match github::parse_workflow_run(&body) {
         Ok(run) => {
+            if let Err(err) = state.engine.record_webhook_repo(&run.repo) {
+                tracing::error!("recording the webhook owner failed: {err:#}");
+                return StatusCode::INTERNAL_SERVER_ERROR;
+            }
             let engine = Arc::clone(&state.engine);
             tokio::spawn(async move {
                 if let Err(err) = engine.ingest(run).await {
@@ -136,6 +140,10 @@ fn relay_run(state: AppState, body: &[u8]) -> StatusCode {
             tracing::warn!("{notice}");
         }
         *slot = Some(notice);
+    }
+    if let Err(err) = state.engine.record_webhook_repo(&delivery.run.repo) {
+        tracing::error!("recording the webhook owner failed: {err:#}");
+        return StatusCode::INTERNAL_SERVER_ERROR;
     }
     tracing::info!(
         delivery = %delivery.delivery,
@@ -258,16 +266,31 @@ pub async fn serve_socket(engine: Arc<Engine>, path: &Path) -> Result<()> {
 
 async fn answer(engine: Arc<Engine>, stream: UnixStream) -> Result<()> {
     let (read, mut write) = stream.into_split();
+    let mut reader = BufReader::new(read);
     let mut line = String::new();
-    BufReader::new(read).read_line(&mut line).await?;
+    reader.read_line(&mut line).await?;
     let response = match serde_json::from_str::<Request>(&line) {
-        Ok(request) => handle(&engine, request).await,
+        Ok(request) => tokio::select! {
+            response = handle(&engine, request) => response,
+            _ = wait_eof(&mut reader) => return Ok(()),
+        },
         Err(err) => Response::Error(format!("bad request: {err}")),
     };
     let mut text = serde_json::to_string(&response)?;
     text.push('\n');
     write.write_all(text.as_bytes()).await?;
     Ok(())
+}
+
+async fn wait_eof<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 16];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
 }
 
 pub async fn handle(engine: &Arc<Engine>, request: Request) -> Response {
@@ -311,9 +334,21 @@ async fn wait(
     let start = since.map_or_else(now, |since| since.min(now()));
     let deadline = now() + timeout;
     let mut checked_workflows = false;
+    let mut refreshed_action_required = false;
+    let mut poll_guard = None;
     loop {
         let notified = engine.changed.notified();
+        let is_webhook = engine.is_webhook_repo(repo)?;
         let state = engine.commit_state(repo, sha, start, now())?;
+        if state.outcome == Outcome::ActionRequired
+            && !is_webhook
+            && !refreshed_action_required
+            && poll_guard.is_none()
+        {
+            refreshed_action_required = true;
+            engine.refresh_external_once(repo, sha).await;
+            continue;
+        }
         if state.outcome != Outcome::Pending {
             return Ok(state);
         }
@@ -325,6 +360,9 @@ async fn wait(
                     ..state
                 });
             }
+        }
+        if !is_webhook && poll_guard.is_none() {
+            poll_guard = engine.ensure_polling(repo, sha);
         }
         if now() >= deadline {
             return Ok(CommitState {
@@ -338,9 +376,16 @@ async fn wait(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
     use crate::config::WaitConfig;
     use crate::engine::{WorkflowCheckFuture, WorkflowProbe};
+    use crate::poll::{
+        PollFuture, PollResponse, PollSchedule, Poller, ResolveShaFuture, RunFetcher,
+    };
     use crate::store::Store;
 
     struct StaticProbe(Result<bool, &'static str>);
@@ -349,6 +394,93 @@ mod tests {
         fn has_active_workflows<'a>(&'a self, _repo: &'a str) -> WorkflowCheckFuture<'a> {
             let result = self.0.map_err(|msg| anyhow::anyhow!(msg));
             Box::pin(async move { result })
+        }
+    }
+
+    struct ScriptedFetcher {
+        calls: AtomicUsize,
+        seen_etags: Mutex<Vec<Option<String>>>,
+        seen_shas: Mutex<Vec<String>>,
+        resolved_sha: Option<String>,
+        responses: Mutex<VecDeque<Result<PollResponse, &'static str>>>,
+    }
+
+    impl ScriptedFetcher {
+        fn new(responses: Vec<Result<PollResponse, &'static str>>) -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                seen_etags: Mutex::new(Vec::new()),
+                seen_shas: Mutex::new(Vec::new()),
+                resolved_sha: None,
+                responses: Mutex::new(responses.into()),
+            })
+        }
+
+        fn with_resolved_sha(
+            resolved_sha: &str,
+            responses: Vec<Result<PollResponse, &'static str>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                seen_etags: Mutex::new(Vec::new()),
+                seen_shas: Mutex::new(Vec::new()),
+                resolved_sha: Some(resolved_sha.into()),
+                responses: Mutex::new(responses.into()),
+            })
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl RunFetcher for ScriptedFetcher {
+        fn resolve_sha<'a>(&'a self, _repo: &'a str, _sha: &'a str) -> ResolveShaFuture<'a> {
+            let resolved = self.resolved_sha.clone();
+            Box::pin(async move { Ok(resolved) })
+        }
+
+        fn fetch_runs<'a>(
+            &'a self,
+            _repo: &'a str,
+            head_sha: &'a str,
+            etag: Option<&'a str>,
+        ) -> PollFuture<'a> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.seen_shas.lock().unwrap().push(head_sha.to_string());
+            self.seen_etags
+                .lock()
+                .unwrap()
+                .push(etag.map(str::to_string));
+            let next = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(PollResponse::NotModified));
+            Box::pin(async move { next.map_err(|msg| anyhow::anyhow!(msg)) })
+        }
+    }
+
+    fn ext_run(
+        repo: &str,
+        sha: &str,
+        status: &str,
+        conclusion: Option<&str>,
+        updated_at: u64,
+    ) -> RunRecord {
+        RunRecord {
+            repo: repo.into(),
+            run_id: 42,
+            run_attempt: 1,
+            head_sha: sha.into(),
+            head_branch: "main".into(),
+            workflow: "CI".into(),
+            event: "pull_request".into(),
+            status: status.into(),
+            conclusion: conclusion.map(Into::into),
+            html_url: format!("https://github.com/{repo}/actions/runs/42"),
+            updated_at,
         }
     }
 
@@ -389,5 +521,262 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.outcome, Outcome::Timeout);
+    }
+
+    #[tokio::test]
+    async fn wait_does_not_poll_webhook_owner_configured_or_recorded() {
+        let fetcher = ScriptedFetcher::new(vec![]);
+        let poller = Poller::new(
+            Arc::clone(&fetcher) as Arc<dyn RunFetcher>,
+            PollSchedule::new(Duration::from_millis(10), Duration::from_millis(40)),
+        );
+        let engine = Engine::with_options(
+            Store::in_memory().unwrap(),
+            Vec::new(),
+            WaitConfig {
+                settle_seconds: 0,
+                no_ci_seconds: 120,
+            },
+            Some(Arc::new(StaticProbe(Ok(true)))),
+            vec!["conao3".into()],
+            Some(Arc::clone(&poller)),
+        );
+        engine.record_webhook_repo("sancode-org/repo").unwrap();
+
+        let state = wait(
+            &engine,
+            "conao3/gh-lookout",
+            "0123456789abcdef0123456789abcdef01234567",
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.outcome, Outcome::Timeout);
+
+        let state = wait(
+            &engine,
+            "sancode-org/another",
+            "0123456789abcdef0123456789abcdef01234567",
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.outcome, Outcome::Timeout);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(fetcher.call_count(), 0);
+        assert_eq!(poller.active_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn wait_polls_external_repo_with_etag_304_until_completion() {
+        let repo = "clojure-lsp/clojure-lsp";
+        let sha = "2ecf241d0fdca9adb31923d02902da636c560f1d";
+        let fetcher = ScriptedFetcher::new(vec![
+            Ok(PollResponse::Runs {
+                runs: vec![ext_run(repo, sha, "in_progress", None, 10)],
+                etag: Some("W/\"e1\"".into()),
+            }),
+            Ok(PollResponse::NotModified),
+            Ok(PollResponse::Runs {
+                runs: vec![ext_run(repo, sha, "completed", Some("success"), 20)],
+                etag: Some("W/\"e2\"".into()),
+            }),
+        ]);
+        let poller = Poller::new(
+            Arc::clone(&fetcher) as Arc<dyn RunFetcher>,
+            PollSchedule::new(Duration::from_millis(20), Duration::from_millis(40)),
+        );
+        let engine = Engine::with_options(
+            Store::in_memory().unwrap(),
+            Vec::new(),
+            WaitConfig {
+                settle_seconds: 0,
+                no_ci_seconds: 120,
+            },
+            Some(Arc::new(StaticProbe(Ok(true)))),
+            vec!["conao3".into()],
+            Some(Arc::clone(&poller)),
+        );
+
+        let state = wait(&engine, repo, sha, 5, None).await.unwrap();
+        assert_eq!(state.outcome, Outcome::Succeeded);
+        assert_eq!(state.runs.len(), 1);
+        assert_eq!(poller.active_count(), 0);
+        assert_eq!(fetcher.call_count(), 3);
+        assert_eq!(
+            *fetcher.seen_etags.lock().unwrap(),
+            vec![None, Some("W/\"e1\"".into()), Some("W/\"e1\"".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_singleflight_aggregates_concurrent_waiters_and_stops_on_disconnect() {
+        let repo = "clojure-lsp/clojure-lsp";
+        let sha = "2ecf241d0fdca9adb31923d02902da636c560f1d";
+        let fetcher = ScriptedFetcher::new(vec![Ok(PollResponse::Runs {
+            runs: vec![ext_run(repo, sha, "in_progress", None, 10)],
+            etag: Some("W/\"e1\"".into()),
+        })]);
+        let poller = Poller::new(
+            Arc::clone(&fetcher) as Arc<dyn RunFetcher>,
+            PollSchedule::new(Duration::from_millis(30), Duration::from_millis(30)),
+        );
+        let engine = Engine::with_options(
+            Store::in_memory().unwrap(),
+            Vec::new(),
+            WaitConfig {
+                settle_seconds: 0,
+                no_ci_seconds: 120,
+            },
+            Some(Arc::new(StaticProbe(Ok(true)))),
+            vec![],
+            Some(Arc::clone(&poller)),
+        );
+
+        let e1 = Arc::clone(&engine);
+        let e2 = Arc::clone(&engine);
+        let e3 = Arc::clone(&engine);
+        let h1 = tokio::spawn(async move { wait(&e1, repo, sha, 30, None).await });
+        let h2 = tokio::spawn(async move { wait(&e2, repo, sha, 30, None).await });
+        let h3 = tokio::spawn(async move { wait(&e3, repo, sha, 30, None).await });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(poller.active_count(), 1);
+        let calls_with_three = fetcher.call_count();
+        assert!(
+            calls_with_three <= 3,
+            "expected singleflight polling, saw {calls_with_three} calls"
+        );
+
+        h1.abort();
+        h2.abort();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(poller.active_count(), 1);
+
+        h3.abort();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(poller.active_count(), 0);
+
+        let count_after_stop = fetcher.call_count();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(fetcher.call_count(), count_after_stop);
+    }
+
+    #[tokio::test]
+    async fn wait_returns_action_required_immediately_and_refreshes_after_approval() {
+        let repo = "clojure-lsp/clojure-lsp";
+        let sha = "2ecf241d0fdca9adb31923d02902da636c560f1d";
+        let fetcher = ScriptedFetcher::new(vec![
+            Ok(PollResponse::Runs {
+                runs: vec![ext_run(repo, sha, "action_required", None, 10)],
+                etag: Some("W/\"blocked\"".into()),
+            }),
+            Ok(PollResponse::NotModified),
+            Ok(PollResponse::Runs {
+                runs: vec![ext_run(repo, sha, "completed", Some("success"), 20)],
+                etag: Some("W/\"done\"".into()),
+            }),
+        ]);
+        let poller = Poller::new(
+            Arc::clone(&fetcher) as Arc<dyn RunFetcher>,
+            PollSchedule::new(Duration::from_millis(20), Duration::from_millis(40)),
+        );
+        let engine = Engine::with_options(
+            Store::in_memory().unwrap(),
+            Vec::new(),
+            WaitConfig {
+                settle_seconds: 0,
+                no_ci_seconds: 120,
+            },
+            Some(Arc::new(StaticProbe(Ok(true)))),
+            vec![],
+            Some(Arc::clone(&poller)),
+        );
+
+        let first = wait(&engine, repo, sha, 5, None).await.unwrap();
+        assert_eq!(first.outcome, Outcome::ActionRequired);
+        assert_eq!(poller.active_count(), 0);
+
+        // Second wait while still unapproved does one conditional refresh (304) and returns immediately.
+        let second = wait(&engine, repo, sha, 5, None).await.unwrap();
+        assert_eq!(second.outcome, Outcome::ActionRequired);
+        assert_eq!(poller.active_count(), 0);
+
+        // Third wait after maintainer approval sees the completed run and succeeds.
+        let third = wait(&engine, repo, sha, 5, None).await.unwrap();
+        assert_eq!(third.outcome, Outcome::Succeeded);
+        assert_eq!(poller.active_count(), 0);
+        assert_eq!(
+            *fetcher.seen_etags.lock().unwrap(),
+            vec![
+                None,
+                Some("W/\"blocked\"".into()),
+                Some("W/\"blocked\"".into())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_resolves_short_sha_when_polling_external_repo() {
+        let repo = "clojure-lsp/clojure-lsp";
+        let full_sha = "2ecf241d0fdca9adb31923d02902da636c560f1d";
+        let fetcher = ScriptedFetcher::with_resolved_sha(
+            full_sha,
+            vec![Ok(PollResponse::Runs {
+                runs: vec![ext_run(repo, full_sha, "completed", Some("success"), 20)],
+                etag: Some("W/\"ok\"".into()),
+            })],
+        );
+        let poller = Poller::new(
+            Arc::clone(&fetcher) as Arc<dyn RunFetcher>,
+            PollSchedule::new(Duration::from_millis(20), Duration::from_millis(40)),
+        );
+        let engine = Engine::with_options(
+            Store::in_memory().unwrap(),
+            Vec::new(),
+            WaitConfig {
+                settle_seconds: 0,
+                no_ci_seconds: 120,
+            },
+            Some(Arc::new(StaticProbe(Ok(true)))),
+            vec![],
+            Some(Arc::clone(&poller)),
+        );
+
+        let state = wait(&engine, repo, "2ecf241", 5, None).await.unwrap();
+        assert_eq!(state.outcome, Outcome::Succeeded);
+        assert_eq!(
+            *fetcher.seen_shas.lock().unwrap(),
+            vec![full_sha.to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_external_repo_with_no_active_workflows_returns_no_ci_without_polling() {
+        let fetcher = ScriptedFetcher::new(vec![]);
+        let poller = Poller::new(
+            Arc::clone(&fetcher) as Arc<dyn RunFetcher>,
+            PollSchedule::new(Duration::from_millis(20), Duration::from_millis(40)),
+        );
+        let engine = Engine::with_options(
+            Store::in_memory().unwrap(),
+            Vec::new(),
+            WaitConfig {
+                settle_seconds: 0,
+                no_ci_seconds: 120,
+            },
+            Some(Arc::new(StaticProbe(Ok(false)))),
+            vec![],
+            Some(Arc::clone(&poller)),
+        );
+
+        let state = wait(&engine, "other/no-ci", "2ecf241", 5, None)
+            .await
+            .unwrap();
+        assert_eq!(state.outcome, Outcome::NoCi);
+        assert_eq!(fetcher.call_count(), 0);
+        assert_eq!(poller.active_count(), 0);
     }
 }

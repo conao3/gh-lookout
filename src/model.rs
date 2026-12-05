@@ -6,6 +6,7 @@ leanfran::lean! {
       attempt : Nat
       completed : Bool
       passed : Bool
+      actionRequired : Bool
       deriving DecidableEq, Repr
 
     inductive Verdict where
@@ -13,6 +14,7 @@ leanfran::lean! {
       | succeeded
       | failed
       | noCi
+      | actionRequired
       deriving DecidableEq, Repr
 
     def newest (runs : List Run) (r : Run) : Bool :=
@@ -24,7 +26,8 @@ leanfran::lean! {
       let rs := latest runs
       if rs.isEmpty then
         if waitStart + noCiAfter ≤ now then .noCi else .pending
-      else if !(rs.all (·.completed)) then .pending
+      else if !(rs.all (fun r => r.completed || r.actionRequired)) then .pending
+      else if rs.any (·.actionRequired) then .actionRequired
       else if now < lastEvent + settle then .pending
       else if rs.all (·.passed) then .succeeded
       else .failed
@@ -127,7 +130,9 @@ leanfran::lean! {
 
     theorem verdict_succeeded_iff (runs : List Run) (now waitStart lastEvent settle noCiAfter : Nat) :
         verdict runs now waitStart lastEvent settle noCiAfter = .succeeded ↔
-          (latest runs ≠ [] ∧ (latest runs).all (·.completed) = true ∧ lastEvent + settle ≤ now
+          (latest runs ≠ [] ∧ (latest runs).all (·.completed) = true
+            ∧ (latest runs).any (·.actionRequired) = false
+            ∧ lastEvent + settle ≤ now
             ∧ (latest runs).all (·.passed) = true) := by
       unfold verdict
       by_cases he : (latest runs).isEmpty = true
@@ -136,17 +141,39 @@ leanfran::lean! {
         split <;> simp
       · have hne : latest runs ≠ [] := fun h => he (by simp [h])
         simp only [he, Bool.false_eq_true, ↓reduceIte]
-        by_cases hc : (latest runs).all (·.completed) = true
-        · by_cases hs : now < lastEvent + settle
-          · simp [hc, hs, hne]; intro h; omega
-          · by_cases hp : (latest runs).all (·.passed) = true
-            · simp [hc, hs, hp, hne]; omega
-            · simp [hc, hs, hp]
-        · simp [hc]
+        by_cases hc : (latest runs).all (fun r => r.completed || r.actionRequired) = true
+        · by_cases ha : (latest runs).any (·.actionRequired) = true
+          · simp [hc, ha]
+          · have ha' : (latest runs).any (·.actionRequired) = false := Bool.eq_false_iff.mpr ha
+            have hcomp : (latest runs).all (·.completed) = true := by
+              rw [List.all_eq_true]
+              intro r hr
+              have h1 := List.all_eq_true.mp hc r hr
+              have h2 : r.actionRequired = false := by
+                cases h : r.actionRequired
+                · rfl
+                · exact absurd (List.any_eq_true.mpr ⟨r, hr, h⟩) ha
+              simp [h2] at h1
+              exact h1
+            by_cases hs : now < lastEvent + settle
+            · simp [hc, ha', hs, hne, hcomp]; intro h; omega
+            · by_cases hp : (latest runs).all (·.passed) = true
+              · simp [hc, ha', hs, hp, hne, hcomp]; omega
+              · simp [hc, ha', hs, hp]
+        · have hnotcomp : (latest runs).all (·.completed) = false := by
+            rw [Bool.eq_false_iff]
+            intro h
+            apply hc
+            rw [List.all_eq_true]
+            intro r hr
+            simp [List.all_eq_true.mp h r hr]
+          simp [hc, hnotcomp]
 
     theorem verdict_failed_iff (runs : List Run) (now waitStart lastEvent settle noCiAfter : Nat) :
         verdict runs now waitStart lastEvent settle noCiAfter = .failed ↔
-          (latest runs ≠ [] ∧ (latest runs).all (·.completed) = true ∧ lastEvent + settle ≤ now
+          (latest runs ≠ [] ∧ (latest runs).all (·.completed) = true
+            ∧ (latest runs).any (·.actionRequired) = false
+            ∧ lastEvent + settle ≤ now
             ∧ (latest runs).all (·.passed) = false) := by
       unfold verdict
       by_cases he : (latest runs).isEmpty = true
@@ -155,27 +182,68 @@ leanfran::lean! {
         split <;> simp
       · have hne : latest runs ≠ [] := fun h => he (by simp [h])
         simp only [he, Bool.false_eq_true, ↓reduceIte]
-        by_cases hc : (latest runs).all (·.completed) = true
-        · by_cases hs : now < lastEvent + settle
-          · simp [hc, hs, hne]; intro h; omega
-          · by_cases hp : (latest runs).all (·.passed) = true
-            · simp [hc, hs, hp]
-            · simp [hc, hs, hp, hne]; omega
+        by_cases hc : (latest runs).all (fun r => r.completed || r.actionRequired) = true
+        · by_cases ha : (latest runs).any (·.actionRequired) = true
+          · simp [hc, ha]
+          · have ha' : (latest runs).any (·.actionRequired) = false := Bool.eq_false_iff.mpr ha
+            have hcomp : (latest runs).all (·.completed) = true := by
+              rw [List.all_eq_true]
+              intro r hr
+              have h1 := List.all_eq_true.mp hc r hr
+              have h2 : r.actionRequired = false := by
+                cases h : r.actionRequired
+                · rfl
+                · exact absurd (List.any_eq_true.mpr ⟨r, hr, h⟩) ha
+              simp [h2] at h1
+              exact h1
+            by_cases hs : now < lastEvent + settle
+            · simp [hc, ha', hs, hne, hcomp]; intro h; omega
+            · by_cases hp : (latest runs).all (·.passed) = true
+              · simp [hc, ha', hs, hp]
+              · simp [hc, ha', hs, hp, hne, hcomp]; omega
+        · have hnotcomp : (latest runs).all (·.completed) = false := by
+            rw [Bool.eq_false_iff]
+            intro h
+            apply hc
+            rw [List.all_eq_true]
+            intro r hr
+            simp [List.all_eq_true.mp h r hr]
+          simp [hc, hnotcomp]
+
+    theorem verdict_actionRequired_iff (runs : List Run) (now waitStart lastEvent settle noCiAfter : Nat) :
+        verdict runs now waitStart lastEvent settle noCiAfter = .actionRequired ↔
+          (latest runs ≠ []
+            ∧ (latest runs).all (fun r => r.completed || r.actionRequired) = true
+            ∧ (latest runs).any (·.actionRequired) = true) := by
+      unfold verdict
+      by_cases he : (latest runs).isEmpty = true
+      · have hnil : latest runs = [] := List.isEmpty_iff.mp he
+        simp [hnil]
+        split <;> simp
+      · have hne : latest runs ≠ [] := fun h => he (by simp [h])
+        simp only [he, Bool.false_eq_true, ↓reduceIte]
+        by_cases hc : (latest runs).all (fun r => r.completed || r.actionRequired) = true
+        · by_cases ha : (latest runs).any (·.actionRequired) = true
+          · simp [hc, ha, hne]
+          · simp [hc, ha]
+            split
+            · simp
+            · split <;> simp
         · simp [hc]
 
     theorem verdict_pending_of_running (runs : List Run) (now waitStart lastEvent settle noCiAfter : Nat)
-        (r : Run) (hr : r ∈ latest runs) (hrun : r.completed = false) :
+        (r : Run) (hr : r ∈ latest runs) (hrun : r.completed = false) (hact : r.actionRequired = false) :
         verdict runs now waitStart lastEvent settle noCiAfter = .pending := by
       unfold verdict
       have hne : (latest runs).isEmpty = false := by
         cases h : latest runs with
         | nil => simp [h] at hr
         | cons _ _ => rfl
-      have hall : (latest runs).all (·.completed) = false := by
+      have hall : (latest runs).all (fun r => r.completed || r.actionRequired) = false := by
         rw [Bool.eq_false_iff]
         intro h
         have := List.all_eq_true.mp h r hr
-        simp [hrun] at this
+        simp [hrun, hact] at this
       simp [hne, hall]
 
     theorem verdict_noCi_iff (runs : List Run) (now waitStart lastEvent settle noCiAfter : Nat) :
@@ -187,7 +255,7 @@ leanfran::lean! {
         simp [hnil]
       · have hne : latest runs ≠ [] := fun h => he (by simp [h])
         simp only [he, Bool.false_eq_true, ↓reduceIte]
-        split <;> (try split) <;> (try split) <;> simp [hne]
+        split <;> (try split) <;> (try split) <;> (try split) <;> simp [hne]
 
     theorem passedConclusion_iff (conclusion : String) :
         passedConclusion conclusion = true ↔

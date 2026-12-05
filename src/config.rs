@@ -14,6 +14,8 @@ pub struct Config {
     pub client: Option<ClientConfig>,
     #[serde(default)]
     pub wait: WaitConfig,
+    #[serde(default)]
+    pub poll: PollConfig,
     #[serde(default, rename = "hook")]
     pub hooks: Vec<Hook>,
 }
@@ -50,6 +52,8 @@ pub struct GithubConfig {
     pub api_url: String,
     #[serde(default = "default_token_command")]
     pub token_command: Vec<String>,
+    #[serde(default)]
+    pub webhook_owners: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -79,6 +83,27 @@ impl Default for WaitConfig {
         Self {
             settle_seconds: default_settle(),
             no_ci_seconds: default_no_ci(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PollConfig {
+    #[serde(default = "default_poll_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_poll_initial_interval")]
+    pub initial_interval_seconds: u64,
+    #[serde(default = "default_poll_max_interval")]
+    pub max_interval_seconds: u64,
+}
+
+impl Default for PollConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_poll_enabled(),
+            initial_interval_seconds: default_poll_initial_interval(),
+            max_interval_seconds: default_poll_max_interval(),
         }
     }
 }
@@ -163,6 +188,18 @@ fn default_settle() -> u64 {
 
 fn default_no_ci() -> u64 {
     120
+}
+
+fn default_poll_enabled() -> bool {
+    true
+}
+
+fn default_poll_initial_interval() -> u64 {
+    15
+}
+
+fn default_poll_max_interval() -> u64 {
+    60
 }
 
 pub fn default_path() -> PathBuf {
