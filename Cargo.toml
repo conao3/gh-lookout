@@ -30,4 +30,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tempfile = "3"
 
 [build-dependencies]
-leanfran-build = "=0.6.0"
+leanfran-build = "=0.15.0"
