@@ -1,6 +1,6 @@
 name = "lookout"
-defaultTargets = ["LeanRustGen"]
+defaultTargets = ["Lookout"]
 
 [[lean_lib]]
-name = "LeanRustGen"
-globs = ["LeanRustGen.+"]
+name = "Lookout"
+globs = ["Lookout.+"]

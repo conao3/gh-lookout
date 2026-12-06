@@ -18,10 +18,11 @@ export default defineConfig({
     singleQuote: false,
     trailingComma: "all",
     sortPackageJson: false,
+    ignorePatterns: ["src/_lean/**"],
   },
   lint: {
     categories: { correctness: "error", suspicious: "warn" },
-    ignorePatterns: ["node_modules", "dist", ".wrangler"],
+    ignorePatterns: ["node_modules", "dist", ".wrangler", "src/_lean/**"],
     options: { typeAware: true, typeCheck: true },
   },
   test: {

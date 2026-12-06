@@ -40,9 +40,9 @@ export function html(strings: TemplateStringsArray, ...values: Part[]): Html {
   return new Html(out)
 }
 
-export const SITE_NAME = "gh-lookout relay"
+export const SITE_NAME = "gh-lookout"
 export const SITE_DESCRIPTION =
-  "gh-lookout receives GitHub's workflow_run webhooks and wakes the agents waiting for CI, so they never poll the GitHub API."
+  "Wait for GitHub Actions from your terminal without polling the GitHub API."
 export const REPO_URL = "https://github.com/conao3/gh-lookout"
 export const APP_URL = "https://github.com/apps/gh-lookout"
 export const INSTALL_URL = `${APP_URL}/installations/new`
@@ -95,7 +95,7 @@ export interface Layout {
 
 function navLinks(): Html {
   return html`<a href="${REPO_URL}#readme">Docs</a><a href="/#pricing">Pricing</a
-    ><a href="${REPO_URL}#set-up">Self-host</a>`
+    ><a href="/#how-it-works">How it works</a>`
 }
 
 export function layout({
@@ -164,7 +164,7 @@ export function layout({
       <body>
         <header class="nav">
           <div class="wrap">
-            <a class="brand" href="/">${icon("logo")}gh-lookout <small>relay</small></a>
+            <a class="brand" href="/">${icon("logo")}gh-lookout</a>
             <nav class="nav-links" aria-label="Main">${navLinks()}</nav>
             <span class="spacer"></span>
             <div class="nav-user">${user}</div>

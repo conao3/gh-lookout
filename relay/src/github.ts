@@ -1,5 +1,5 @@
 import * as z from "zod"
-import { type Account, AccountSchema } from "./lib.ts"
+import { type Account, AccountSchema, GitHubRun, RequestError, runRecord } from "./lib.ts"
 
 const encoder = new TextEncoder()
 
@@ -270,32 +270,84 @@ export async function listUserInstallations(token: string): Promise<StoredInstal
   return installations
 }
 
-const RepositoryList = z.object({
-  total_count: z.number(),
-  repositories: z.array(z.object({ id: z.number() })),
-})
-
-export interface RepositoryPage {
-  repositories: { id: number }[]
-  totalCount: number
-  nextPage: number | null
+export function githubFetch(path: string, token: string, extra: Record<string, string> = {}) {
+  return fetch(new URL(path, API), {
+    headers: { ...headers(token), ...extra },
+    redirect: "manual",
+    signal: AbortSignal.timeout(10_000),
+  })
 }
 
-export async function listInstallationRepositoriesPage(
+export async function repoAccess(
+  repo: string,
   token: string,
-  installationId: number,
-  page: number,
-  now = Date.now(),
-): Promise<RepositoryPage> {
-  const response = await userApi(
-    `/user/installations/${installationId}/repositories?per_page=${PAGE_SIZE}&page=${page}`,
-    token,
-    now,
-  )
-  const result = RepositoryList.parse(await response.json())
-  return {
-    repositories: result.repositories,
-    totalCount: result.total_count,
-    nextPage: nextPage(response, page, result.total_count),
+): Promise<{ private: boolean } | null> {
+  const response = await githubFetch(`/repos/${repo}`, token)
+  if ([401, 403, 404].includes(response.status)) return null
+  if (!response.ok) throw responseError(response, Date.now())
+  return z.object({ private: z.boolean() }).parse(await response.json())
+}
+
+export async function repoInstallation(repo: string, jwt: string) {
+  const response = await githubFetch(`/repos/${repo}/installation`, jwt)
+  if (response.status === 404) return null
+  if (!response.ok) throw responseError(response, Date.now())
+  const data = z
+    .object({ id: z.number(), suspended_at: z.string().nullish() })
+    .parse(await response.json())
+  return data.suspended_at ? null : data.id
+}
+
+export async function resolveSha(repo: string, sha: string, token: string): Promise<string> {
+  const response = await githubFetch(`/repos/${repo}/commits/${sha}`, token, {
+    Accept: "application/vnd.github.sha",
+  })
+  if ([403, 404, 422].includes(response.status)) {
+    throw new RequestError(
+      response.status === 403 ? 403 : 404,
+      "Commit not found or repository is private without the GitHub App installed",
+    )
   }
+  if (!response.ok) throw responseError(response, Date.now())
+  return z
+    .string()
+    .regex(/^[a-f\d]{40}$/i)
+    .parse((await response.text()).trim())
+    .toLowerCase()
+}
+
+export async function workflowRuns(repo: string, sha: string, token: string, etag?: string) {
+  const response = await githubFetch(
+    `/repos/${repo}/actions/runs?head_sha=${sha}&per_page=100`,
+    token,
+    etag ? { "If-None-Match": etag } : {},
+  )
+  if (response.status === 304) return null
+  if (!response.ok) throw responseError(response, Date.now())
+  const data = z.object({ workflow_runs: z.array(GitHubRun) }).parse(await response.json())
+  return {
+    etag: response.headers.get("ETag") ?? undefined,
+    runs: data.workflow_runs
+      .filter((run) => run.head_sha.toLowerCase() === sha)
+      .map((run) => runRecord(repo, run)),
+  }
+}
+
+export async function hasActiveWorkflows(repo: string, token: string): Promise<boolean> {
+  let page: number | null = 1
+  while (page !== null) {
+    const response = await userApi(
+      `/repos/${repo}/actions/workflows?per_page=100${page === 1 ? "" : `&page=${page}`}`,
+      token,
+    )
+    const data = z
+      .object({
+        total_count: z.number().optional(),
+        workflows: z.array(z.object({ state: z.string() })),
+      })
+      .parse(await response.json())
+    if (data.workflows.some((workflow) => workflow.state === "active")) return true
+    page = nextPage(response, page, data.total_count ?? 0)
+  }
+  return false
 }

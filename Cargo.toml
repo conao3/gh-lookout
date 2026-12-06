@@ -3,31 +3,20 @@ name = "gh-lookout"
 version = "0.1.4"
 edition = "2024"
 license = "Apache-2.0"
-description = "Receive GitHub webhooks once and wake the agents waiting for CI"
+description = "Wait for GitHub Actions from the command line"
 repository = "https://github.com/conao3/gh-lookout"
-include = ["/src", "/build.rs", "/.leanfran/cache", "/LICENSE", "/README.md"]
+include = ["/src", "/tests", "/LICENSE", "/README.md"]
 
 [dependencies]
 anyhow = "1"
-axum = "0.8"
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4", features = ["derive"] }
-hex = "0.4"
-hmac = "0.13"
-leanfran = { version = "=0.6.0", default-features = false }
+futures-util = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
-rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.11"
-subtle = "2"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "time"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 toml = "1.2"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
 
-[dev-dependencies]
 tempfile = "3"
-
-[build-dependencies]
-leanfran-build = "=0.6.0"

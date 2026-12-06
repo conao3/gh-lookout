@@ -152,7 +152,7 @@ form.inline { display: inline; margin: 0; }
 .node-icon.agents { background: var(--done-bg); color: var(--done); }
 .arrow { flex: 0 0 72px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; color: var(--fg-muted); font-size: 0.75rem; text-align: center; }
 .arrow svg { width: 48px; height: 12px; }
-.plans { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.plans { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; max-width: 840px; }
 .plan { border: 1px solid var(--border); border-radius: 12px; padding: 32px; display: flex; flex-direction: column; gap: 16px; }
 .plan.hl { border-color: var(--sponsors); box-shadow: 0 0 0 1px var(--sponsors); }
 .plan h3 { margin: 0; font-size: 1.25rem; display: flex; align-items: center; gap: 8px; }

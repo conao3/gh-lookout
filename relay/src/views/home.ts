@@ -1,4 +1,4 @@
-import { INSTALL_URL, REPO_URL, SITE_NAME, arrowSvg, html, icon, layout } from "../html.ts"
+import { INSTALL_URL, SITE_NAME, arrowSvg, html, icon, layout } from "../html.ts"
 import { homeJsonLd } from "../seo.ts"
 
 export interface HomeSettings {
@@ -15,7 +15,7 @@ export const WATCH_REQUESTS_PER_HOUR = 2 * (3600 / 3)
 export const REST_LIMIT = 5000
 
 export function homePage({ free, delayMinutes, login, publicUrl }: HomeSettings) {
-  const body = html` <div class="wrap">
+  const body = html`<div class="wrap">
     <section class="hero">
       <div>
         <span class="label accent">Why gh-lookout</span>
@@ -27,9 +27,9 @@ export function homePage({ free, delayMinutes, login, publicUrl }: HomeSettings)
           <code>gh</code> command fails until the hour resets.
         </p>
         <p class="answer">
-          gh-lookout lets GitHub tell you instead. One daemon receives GitHub's webhooks, and every
-          <code class="nowrap">gh lookout wait</code> wakes the moment CI finishes, with no API
-          requests while it waits.
+          gh-lookout lets GitHub tell <code class="nowrap">lookout.conao3.com</code> once via
+          webhooks, and wakes every <code class="nowrap">gh lookout wait</code> over WebSocket the
+          moment CI finishes, with zero API requests on your machine and no local daemon to run.
         </p>
         <div class="actions">
           <a class="btn lg primary" href="${INSTALL_URL}"
@@ -70,38 +70,41 @@ export function homePage({ free, delayMinutes, login, publicUrl }: HomeSettings)
         </p>
       </figure>
     </section>
+
     <section class="section" id="how-it-works">
       <div class="eyebrow">The fix</div>
       <h2>How it works</h2>
       <p>
-        GitHub sends each workflow run to the relay once. The relay forwards it to every subscribed
-        member with read access to the repository. Each member uses their own daemon.
+        GitHub sends each <code>workflow_run</code> webhook to <code>lookout.conao3.com</code> once.
+        For public repositories without the App installed, Lookout shares one conditional
+        <code>ETag</code> poll per commit. Your CLI connects directly over WebSocket and exits with
+        the commit's verdict.
       </p>
       <div class="flow">
         <div class="node">
           <div class="node-icon gh">${icon("github")}</div>
           <h3>GitHub</h3>
-          <p>Sends <code>workflow_run</code>: requested, in_progress, completed</p>
+          <p>
+            Sends <code>workflow_run</code> webhooks for installed repos, or answers shared
+            <code>ETag</code> checks for external public OSS repos
+          </p>
         </div>
-        <div class="arrow">${arrowSvg}webhook</div>
+        <div class="arrow">${arrowSvg}webhook / ETag</div>
         <div class="node hl">
           <div class="node-icon relay">${icon("cloud")}</div>
           <h3>lookout.conao3.com</h3>
-          <p>Checks the signature, counts completed runs, retries for 3 days</p>
+          <p>
+            Stores run state per owner, evaluates the commit verdict with a Lean 4 verified model,
+            and checks private repo access
+          </p>
         </div>
-        <div class="arrow">${arrowSvg}signed POST</div>
-        <div class="node">
-          <div class="node-icon daemon">${icon("server")}</div>
-          <h3>Your daemon</h3>
-          <p><code>gh lookout serve</code> keeps each commit's runs in SQLite</p>
-        </div>
-        <div class="arrow">${arrowSvg}socket / HTTP</div>
+        <div class="arrow">${arrowSvg}WebSocket</div>
         <div class="node">
           <div class="node-icon agents">${icon("cpu")}</div>
           <h3>Your agents</h3>
           <p>
             <code>gh lookout wait</code> exits 0 on success, 1 on failure, 2 on timeout, 3 with no
-            CI
+            CI, and 5 when approval is needed
           </p>
         </div>
       </div>
@@ -109,56 +112,54 @@ export function homePage({ free, delayMinutes, login, publicUrl }: HomeSettings)
         <div>
           <h3>What your agent runs</h3>
           <p class="muted">
-            After a push, the agent runs one command. It returns when every workflow of the commit
-            has finished, with exit code 0 on success, 1 on failure, 2 on timeout and 3 when the
-            commit has no CI.
+            After a push, run one command. It wakes the moment every workflow on that commit
+            finishes, without running a background daemon or exposing a port.
           </p>
         </div>
         <div class="term" aria-label="Example terminal session">
-          <div class="term-bar"><i></i><i></i><i></i><span>agent@helios</span></div>
+          <div class="term-bar"><i></i><i></i><i></i><span>agent@workstation</span></div>
           <pre><span class="p">$</span> git push
 <span class="p">$</span> gh lookout wait conao3/gh-lookout f5c4255
 conao3/gh-lookout f5c4255 <span class="g">success</span>
-  CI <span class="g">success</span> <span class="b">…/actions/runs/46111336090</span>
-  Release <span class="g">success</span> <span class="b">…/actions/runs/46111652418</span>
+  CI <span class="g">success</span> <span class="b">.../actions/runs/46111336090</span>
+  Release <span class="g">success</span> <span class="b">.../actions/runs/46111652418</span>
 <span class="p">$</span> echo $?
 0</pre>
         </div>
       </div>
     </section>
+
     <section class="section" id="set-up">
       <div class="eyebrow">Set up</div>
       <h2>Three steps</h2>
-      <p>With the App installed, anyone with repository read access can subscribe.</p>
+      <p>No daemon, no local database, and no public endpoint on your machine.</p>
       <div class="steps">
         <div class="box">
           <div class="box-body">
-            <div class="step-title"><span class="step-n">1</span>Install the GitHub App</div>
-            <p class="muted">Install it once for the repositories your team wants to watch.</p>
-            <a class="btn" href="${INSTALL_URL}">${icon("github")}github.com/apps/gh-lookout</a>
-          </div>
-        </div>
-        <div class="box">
-          <div class="box-body">
-            <div class="step-title"><span class="step-n">2</span>Run the daemon</div>
-            <p class="muted">Expose it over HTTPS, for example with Tailscale Funnel.</p>
+            <div class="step-title"><span class="step-n">1</span>Install the CLI and sign in</div>
+            <p class="muted">Install the gh extension and approve the terminal in your browser.</p>
             <code class="step-code"
-              >gh extension install conao3/gh-lookout<br />gh lookout serve</code
+              >gh extension install conao3/gh-lookout<br />gh lookout login</code
             >
           </div>
         </div>
         <div class="box">
           <div class="box-body">
-            <div class="step-title"><span class="step-n">3</span>Connect and subscribe</div>
+            <div class="step-title"><span class="step-n">2</span>Install the GitHub App</div>
             <p class="muted">
-              Sign in with GitHub, save your daemon URL and relay secret, and subscribe to an
-              installation.
+              Install the App for private repositories and zero-API webhook updates. Public
+              repositories work without it.
             </p>
-            ${
-              login
-                ? html`<a class="btn dark" href="/account">Go to your account</a>`
-                : html`<a class="btn dark" href="/signin">${icon("github")}Sign in with GitHub</a>`
-            }
+            <a class="btn" href="${INSTALL_URL}">${icon("github")}github.com/apps/gh-lookout</a>
+          </div>
+        </div>
+        <div class="box">
+          <div class="box-body">
+            <div class="step-title"><span class="step-n">3</span>Wait for CI</div>
+            <p class="muted">
+              Run <code>wait</code> from any terminal, SSH session, or coding agent.
+            </p>
+            <code class="step-code">gh lookout wait OWNER/REPO SHA<br />gh lookout status</code>
           </div>
         </div>
       </div>
@@ -168,8 +169,8 @@ conao3/gh-lookout f5c4255 <span class="g">success</span>
       <div class="eyebrow">Plans</div>
       <h2>Pricing</h2>
       <p>
-        Only completed workflow runs count. <code>queued</code> and <code>in_progress</code> are
-        forwarded and never counted.
+        Only completed workflow runs that you wait on count. <code>queued</code> and
+        <code>in_progress</code> runs are never counted.
       </p>
       <div class="plans">
         <div class="plan">
@@ -179,15 +180,21 @@ conao3/gh-lookout f5c4255 <span class="g">success</span>
             <li>${icon("check")}<span>${n(free)} completed runs per account each week</span></li>
             <li>
               ${icon("check")}<span
-                >After that, deliveries arrive ${delayMinutes} minutes late until the week ends
-                (Monday 00:00 UTC)</span
+                >After that, results arrive ${delayMinutes} minutes late until the week ends (Monday
+                00:00 UTC)</span
               >
             </li>
-            <li>${icon("check")}<span>Retries for 3 days if your daemon is down</span></li>
+            <li>
+              ${icon("check")}<span>Works for webhook repos and external public OSS repos</span>
+            </li>
           </ul>
-          <a class="btn lg primary block" href="${INSTALL_URL}"
-            >${icon("github")}Install the GitHub App</a
-          >
+          ${
+            login
+              ? html`<a class="btn lg primary block" href="/account">Manage your account</a>`
+              : html`<a class="btn lg primary block" href="/signin"
+                  >${icon("github")}Sign in with GitHub</a
+                >`
+          }
         </div>
         <div class="plan hl">
           <h3>Sponsor <span class="label sponsors">No delay</span></h3>
@@ -203,18 +210,6 @@ conao3/gh-lookout f5c4255 <span class="g">success</span>
             >${icon("heart")}Sponsor conao3</a
           >
         </div>
-        <div class="plan">
-          <h3>Self-host</h3>
-          <div class="price">$0 <small>your own GitHub App</small></div>
-          <ul>
-            <li>${icon("check")}<span>GitHub sends webhooks straight to your daemon</span></li>
-            <li>${icon("check")}<span>No relay, no limit</span></li>
-            <li>
-              ${icon("check")}<span>You keep a public HTTPS endpoint and the App's secrets</span>
-            </li>
-          </ul>
-          <a class="btn lg block" href="${REPO_URL}#set-up">Read the self-host guide</a>
-        </div>
       </div>
     </section>
 
@@ -225,39 +220,42 @@ conao3/gh-lookout f5c4255 <span class="g">success</span>
         <div>
           <h3>What counts as a run?</h3>
           <p>
-            One completed workflow run. A rerun counts again. Your GitHub account shares one weekly
-            quota of ${n(free)} completed runs across all your subscriptions.
+            One completed workflow run returned to your account while waiting. Re-waiting on the
+            same run attempt does not count twice. Your GitHub account shares one weekly allowance
+            of ${n(free)} completed runs across all your machines.
           </p>
         </div>
         <div>
-          <h3>What does the relay keep?</h3>
+          <h3>What about external public OSS repositories?</h3>
           <p>
-            The relay keeps your endpoint, relay secret, weekly usage, the last 50 delivery records,
-            and waiting deliveries for up to 3 days. It keeps delivery IDs for 7 days to recognize
-            duplicates. It stores GitHub OAuth tokens and caches repository access for up to 24
-            hours to check private deliveries. Disconnecting clears your endpoint, tokens,
-            permissions cache and waiting deliveries.
+            When the GitHub App is not installed on a public repository, Lookout polls GitHub on
+            your behalf using your GitHub OAuth token, sharing one conditional
+            <code>ETag</code> (<code>304 Not Modified</code>) loop per commit and stopping as soon
+            as all waiting terminals disconnect.
           </p>
         </div>
         <div>
-          <h3>What if my daemon is down?</h3>
+          <h3>How are private repositories protected?</h3>
           <p>
-            The relay retries after 1, 5 and 30 minutes for 3 days. When
-            <code>gh lookout serve</code> starts, it fetches the runs it missed.
+            Private repositories require the GitHub App to be installed. Before streaming or
+            returning any private commit state, Lookout verifies that your GitHub account has read
+            access to that repository.
           </p>
         </div>
         <div>
-          <h3>Is the delay ever longer than ${delayMinutes} minutes?</h3>
+          <h3>What does Lookout keep?</h3>
           <p>
-            A delayed delivery waits ${delayMinutes} minutes. It can wait longer if your daemon is
-            down or the relay needs to verify your access to a private repository.
+            Lookout stores recent workflow run metadata for 14 days, hashed CLI tokens (up to 20 per
+            account), weekly usage counts, and your GitHub OAuth token to check private repository
+            read access. Disconnecting on the account page clears your authorization and revokes all
+            CLI tokens immediately.
           </p>
         </div>
       </div>
     </section>
   </div>`
   return layout({
-    title: SITE_NAME,
+    title: `${SITE_NAME} | Wait for GitHub Actions`,
     login,
     body,
     publicUrl,

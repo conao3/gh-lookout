@@ -139,8 +139,6 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Build
-        env:
-          LEANFRAN_OFFLINE: "1"
         run: cargo build --locked --release
       - name: Name the binary for gh extensions
         env:

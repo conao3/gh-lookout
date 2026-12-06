@@ -15,7 +15,7 @@
   },
   "durable_objects": {
     "bindings": [
-      { "name": "INSTALLATIONS", "class_name": "Installation" },
+      { "name": "OWNERS", "class_name": "Owner" },
       { "name": "SPONSORS", "class_name": "Sponsors" },
       { "name": "USERS", "class_name": "User" },
     ],
@@ -24,5 +24,6 @@
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["Installation", "Sponsors"] },
     { "tag": "v2", "new_sqlite_classes": ["User"] },
+    { "tag": "v3", "new_sqlite_classes": ["Owner"], "deleted_classes": ["Installation"] },
   ],
 }

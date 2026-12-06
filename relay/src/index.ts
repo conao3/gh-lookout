@@ -3,40 +3,36 @@ import * as z from "zod"
 import { SCRIPT, STYLE } from "./assets.ts"
 import appleTouchIcon from "./assets/apple-touch-icon.png"
 import ogIndex from "./assets/og-index.png"
+import { SponsorsCore, type Store, type TransactionalStore } from "./core.ts"
 import {
-  InstallationCore,
-  type SendResult,
-  type Settings,
-  SponsorsCore,
-  type Store,
-  type TransactionalStore,
-  UserCore,
-} from "./core.ts"
-import {
-  type OAuthTokens,
-  type StoredInstallation,
   appJwt,
   exchangeCode,
   getUser,
   installationToken,
   isSponsoredBy,
-  listInstallationRepositoriesPage,
   listUserInstallations,
   refreshUserToken,
+  repoAccess,
+  repoInstallation,
 } from "./github.ts"
-import { FAVICON, INSTALL_URL, NOINDEX_HEADERS, asset, html, htmlResponse, icon } from "./html.ts"
+import { FAVICON, NOINDEX_HEADERS, asset, htmlResponse } from "./html.ts"
 import {
   type Account,
-  type ParsedWorkflowRun,
+  type CommitState,
+  type RunRecord,
   AccountSchema,
-  AuthorizationEvent,
   InstallationEvent,
-  InstallationRepositoriesEvent,
+  RequestError,
+  SHA,
+  USER_CODE,
+  WorkflowEvent,
   parseJson,
-  parseWorkflowRun,
-  pingMessage,
+  runRecord,
+  validRepo,
   verify,
+  waitQuery,
 } from "./lib.ts"
+import { OwnerCore, type WaitIdentity } from "./owner.ts"
 import { llmsTxt, robotsTxt, sitemapXml } from "./seo.ts"
 import {
   type Session,
@@ -47,28 +43,21 @@ import {
   sameOrigin,
   sessionCookie,
 } from "./session.ts"
-import {
-  type AccountEntry,
-  type Flash,
-  accountPage,
-  errorPage,
-  secretPage,
-} from "./views/account.ts"
+import { UserCore } from "./user.ts"
+import { accountPage, errorPage, secretPage, verifyPage } from "./views/account.ts"
 import { homePage } from "./views/home.ts"
-
-const SponsorshipEvent = z.object({
-  action: z.string(),
-  sponsorship: z.object({ sponsor: AccountSchema }),
-})
 
 const STATE_COOKIE = "lookout_oauth_state"
 const TEXT = "text/plain; charset=utf-8"
-const XML = "application/xml; charset=utf-8"
 const DOCUMENT_CACHE = "public, max-age=3600"
 const IMAGE_CACHE = `${DOCUMENT_CACHE}, stale-while-revalidate=604800`
+const Label = z.string().trim().min(1).max(80)
+const DeviceCode = z.string().regex(/^[a-f\d]{64}$/)
+const TokenId = /^[a-f\d]{16}$/
+const NO_STORE = { "Cache-Control": "no-store" }
 
 export interface Env {
-  INSTALLATIONS: DurableObjectNamespace<Installation>
+  OWNERS: DurableObjectNamespace<Owner>
   USERS: DurableObjectNamespace<User>
   SPONSORS: DurableObjectNamespace<Sponsors>
   FREE_COMPLETED_PER_WEEK: string
@@ -79,6 +68,7 @@ export interface Env {
   APP_PRIVATE_KEY: string
   CLIENT_ID: string
   CLIENT_SECRET: string
+  GITHUB_WEBHOOK_SECRET?: string
   WEBHOOK_SECRET: string
   SPONSORS_WEBHOOK_SECRET: string
   SESSION_SECRET: string
@@ -97,502 +87,538 @@ function store(storage: DurableObjectTransaction | DurableObjectStorage): Store 
 }
 
 function transactionalStore(storage: DurableObjectStorage): TransactionalStore {
-  return {
-    ...store(storage),
-    transaction: (action) => storage.transaction((txn) => action(store(txn))),
-  }
+  return { ...store(storage), transaction: (fn) => storage.transaction((txn) => fn(store(txn))) }
 }
 
-async function send(
-  url: string,
-  body: string,
-  headers: Record<string, string>,
-): Promise<SendResult> {
-  try {
-    const response = await fetch(url, {
-      method: "POST",
-      headers,
-      body,
-      redirect: "manual",
-      signal: AbortSignal.timeout(10_000),
-    })
-    return { status: response.status, body: (await response.text()).slice(0, 1000) }
-  } catch (err) {
-    const name = err instanceof Error ? err.name : ""
-    return { error: name === "TimeoutError" ? "no answer within 10 seconds" : "could not connect" }
-  }
+const user = (env: Env, id: number) => env.USERS.get(env.USERS.idFromName(String(id)))
+const owner = (env: Env, login: string) =>
+  env.OWNERS.get(env.OWNERS.idFromName(login.toLowerCase()))
+const sponsors = (env: Env) => env.SPONSORS.get(env.SPONSORS.idFromName("global"))
+
+function json(data: unknown, status = 200) {
+  return Response.json(data, { status, headers: NO_STORE })
 }
 
-function settings(env: Env): Settings {
-  return {
-    free: Number(env.FREE_COMPLETED_PER_WEEK),
-    delaySeconds: Number(env.DELAY_SECONDS),
-    maintainer: env.MAINTAINER,
-  }
-}
-
-function user(env: Env, id: number): DurableObjectStub<User> {
-  return env.USERS.get(env.USERS.idFromName(String(id)))
+function errorResponse(error: unknown) {
+  if (error instanceof RequestError)
+    return new Response(error.message, { status: error.status, headers: NO_STORE })
+  console.error("Lookout request failed", error instanceof Error ? error.name : "unknown error")
+  return new Response("Lookout could not complete the request", { status: 502, headers: NO_STORE })
 }
 
 export class User extends DurableObject<Env> {
-  private core = new UserCore(transactionalStore(this.ctx.storage), settings(this.env), {
-    send,
-    isSponsor: (account) =>
-      this.env.SPONSORS.get(this.env.SPONSORS.idFromName("global")).isSponsor(account),
-    refreshToken: (token) => refreshUserToken(this.env.CLIENT_ID, this.env.CLIENT_SECRET, token),
-    repositoriesPage: listInstallationRepositoriesPage,
-    unsubscribe: (id, account, version) =>
-      installation(this.env, id).unsubscribe(account.id, version),
-  })
+  private core = new UserCore(
+    transactionalStore(this.ctx.storage),
+    {
+      free: Number(this.env.FREE_COMPLETED_PER_WEEK),
+      delaySeconds: Number(this.env.DELAY_SECONDS),
+      maintainer: this.env.MAINTAINER,
+    },
+    {
+      isSponsor: (account) => sponsors(this.env).isSponsor(account),
+      refreshToken: (token) => refreshUserToken(this.env.CLIENT_ID, this.env.CLIENT_SECRET, token),
+      repoAccess,
+      installations: listUserInstallations,
+    },
+  )
 
-  setEndpoint(account: Account, endpoint: string) {
-    return this.core.setEndpoint(account, endpoint)
+  signIn(...args: Parameters<UserCore["signIn"]>) {
+    return this.core.signIn(...args)
   }
-
-  rotate(account: Account) {
-    return this.core.rotate(account)
+  createToken(label: string) {
+    return this.core.createToken(label, Date.now())
   }
-
-  usage(account: Account) {
-    return this.core.usage(account, Date.now())
+  verifyToken(id: string, value: string) {
+    return this.core.verifyToken(id, value, Date.now())
   }
-
-  overview() {
-    return this.core.overview(Date.now())
+  hasToken(id: string) {
+    return this.core.hasToken(id)
   }
-
-  signIn(account: Account, tokens: OAuthTokens, installations: StoredInstallation[]) {
-    return this.core.signIn(account, tokens, installations, Date.now())
+  listTokens() {
+    return this.core.listTokens()
   }
-
-  installations() {
-    return this.core.installations()
+  revokeToken(id: string) {
+    return this.core.revokeToken(id)
   }
-
-  activateSubscription(id: number, version: number, now: number) {
-    return this.core.activateSubscription(id, version, now)
+  revokeAllTokens() {
+    return this.core.revokeAllTokens()
   }
-
-  revokeInstallation(id: number, version: number) {
-    return this.core.revokeInstallation(id, version)
-  }
-
-  installationChanged(...args: Parameters<UserCore["installationChanged"]>) {
-    return this.core.installationChanged(...args)
-  }
-
   revokeAuthorization() {
     return this.core.revokeAuthorization()
   }
-
-  acceptFromInstallation(
-    delivery: string,
-    parsed: ParsedWorkflowRun,
-    version: number,
-    now: number,
-  ) {
-    return this.core.acceptFromInstallation(delivery, parsed, version, now)
-  }
-
-  retryNow() {
-    return this.core.retryNow(Date.now())
-  }
-
-  ping() {
-    return this.core.ping()
-  }
-
   disconnect() {
-    return this.core.disconnect(Date.now())
+    return this.core.disconnect()
+  }
+  recordWatchedOwner(login: string) {
+    return this.core.recordWatchedOwner(login)
+  }
+  statusOwners() {
+    return this.core.statusOwners(Date.now())
+  }
+  getFreshUserToken(now: number) {
+    return this.core.getFreshUserToken(now)
+  }
+  canAccessRepo(repo: string, now: number) {
+    return this.core.canAccessRepo(repo, now)
+  }
+  recordWaitCompleted(runs: RunRecord[], now: number) {
+    return this.core.recordWaitCompleted(runs, now)
+  }
+  takeNotice(now: number) {
+    return this.core.takeNotice(now)
+  }
+  usage() {
+    return this.core.usage(Date.now())
   }
 
-  override alarm() {
-    return this.core.drain(Date.now(), Date.now)
+  async alarm() {
+    // Existing User objects can still have a scheduled alarm from the previous version.
+    await this.ctx.storage.deleteAlarm()
   }
 }
 
-export class Installation extends DurableObject<Env> {
-  private core = new InstallationCore(
-    transactionalStore(this.ctx.storage),
-    Number(this.ctx.id.name),
-    (id) => user(this.env, id),
-  )
+async function authenticate(request: Request, env: Env): Promise<WaitIdentity & Account> {
+  const token = request.headers
+    .get("Authorization")
+    ?.match(/^Bearer (lkt_(\d{1,16})_([a-f\d]{16})_[a-f\d]{64})$/i)
+  const userId = Number(token?.[2])
+  const tokenId = token?.[3]
+  if (!token?.[1] || !tokenId || !Number.isSafeInteger(userId) || userId <= 0) {
+    throw new RequestError(401, "Invalid CLI token")
+  }
+  const account = await user(env, userId).verifyToken(tokenId, token[1])
+  if (!account || account.id !== userId) throw new RequestError(401, "Invalid CLI token")
+  return { ...account, userId, tokenId }
+}
 
-  subscribe(owner: Account, account: Account) {
-    return this.core.subscribe(owner, account, Date.now())
+export class Owner extends DurableObject<Env> {
+  private core: OwnerCore
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env)
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"))
+    this.core = new OwnerCore(
+      transactionalStore(ctx.storage),
+      {
+        sockets: (tag) => ctx.getWebSockets(tag),
+        upgrade: (tag, waiter) => {
+          const { 0: client, 1: socket } = new WebSocketPair()
+          ctx.acceptWebSocket(socket, [tag])
+          socket.serializeAttachment(waiter)
+          return { socket, response: new Response(null, { status: 101, webSocket: client }) }
+        },
+      },
+      {
+        installation: async (repo) =>
+          repoInstallation(repo, await appJwt(env.APP_ID, env.APP_PRIVATE_KEY)),
+        canAccessRepo: (id, repo, now) => user(env, id).canAccessRepo(repo, now),
+        hasToken: ({ userId, tokenId }) => user(env, userId).hasToken(tokenId),
+        userToken: (id, now) => user(env, id).getFreshUserToken(now),
+        recordWaitCompleted: (id, runs, now) => user(env, id).recordWaitCompleted(runs, now),
+        takeNotice: (id, now) => user(env, id).takeNotice(now),
+        createToken: async (id, label) => {
+          const minted = await user(env, id).createToken(label)
+          return minted && { token: minted.token, login: minted.login }
+        },
+      },
+    )
   }
 
-  unsubscribe(userId: number, version?: number) {
-    return this.core.unsubscribe(userId, version)
+  async fetch(request: Request): Promise<Response> {
+    try {
+      const now = Date.now()
+      const identity = await authenticate(request, this.env)
+      const query = waitQuery(new URL(request.url).searchParams, now)
+      if (!query)
+        throw new RequestError(
+          400,
+          "Expected repo=OWNER/REPO, a 7 to 40 digit hex SHA and timeout from 1 to 7200 seconds",
+        )
+      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+        throw new RequestError(426, "A WebSocket upgrade is required")
+      }
+      const response = await this.core.wait(
+        { userId: identity.userId, tokenId: identity.tokenId },
+        query,
+        now,
+      )
+      this.ctx.waitUntil(user(this.env, identity.userId).recordWatchedOwner(ownerName(query.repo)))
+      return response
+    } catch (error) {
+      return errorResponse(error)
+    }
   }
 
-  isSubscribed(userId: number) {
-    return this.core.isSubscribed(userId)
+  async status(
+    id: number,
+    repo?: string,
+    sha?: string,
+  ): Promise<{ commits: CommitState[] } | { denied: true }> {
+    try {
+      return { commits: await this.core.status(id, repo, sha) }
+    } catch (error) {
+      if (error instanceof RequestError && error.status === 403) return { denied: true }
+      throw error
+    }
   }
 
-  enqueueFanout(delivery: string, parsed: ParsedWorkflowRun) {
-    return this.core.enqueueFanout(delivery, parsed, Date.now())
+  workflow(...args: Parameters<OwnerCore["workflow"]>) {
+    return this.core.workflow(...args)
   }
-
-  suspend() {
-    return this.core.suspend(Date.now())
+  changeInstallation(...args: Parameters<OwnerCore["changeInstallation"]>) {
+    return this.core.changeInstallation(...args)
   }
-
-  unsuspend() {
-    return this.core.unsuspend(Date.now())
+  startDevice(label: string) {
+    return this.core.startDevice(label)
   }
-
-  deleteInstallation() {
-    return this.core.deleteInstallation(Date.now())
+  deviceInfo(code: string) {
+    return this.core.deviceInfo(code)
   }
-
-  removeRepositories(repoIds: number[]) {
-    return this.core.removeRepositories(repoIds, Date.now())
+  approveDevice(code: string, id: number) {
+    return this.core.approveDevice(code, id)
   }
-
-  addRepositories(repoIds: number[]) {
-    return this.core.addRepositories(repoIds, Date.now())
+  pollDevice(code: string) {
+    return this.core.pollDevice(code)
   }
-
-  override alarm() {
-    return this.core.drainFanout(Date.now())
+  alarm() {
+    return this.core.alarm()
+  }
+  webSocketMessage() {}
+  webSocketClose(socket: WebSocket) {
+    return this.core.closeSocket(socket)
+  }
+  webSocketError(socket: WebSocket) {
+    return this.core.closeSocket(socket)
   }
 }
 
 export class Sponsors extends DurableObject<Env> {
-  private core(): SponsorsCore {
-    return new SponsorsCore(store(this.ctx.storage), async (account) => {
-      const jwt = await appJwt(this.env.APP_ID, this.env.APP_PRIVATE_KEY)
-      const token = await installationToken(jwt, this.env.MAINTAINER)
-      return isSponsoredBy(token, this.env.MAINTAINER, account.login)
-    })
-  }
+  private core = new SponsorsCore(store(this.ctx.storage), async (account) => {
+    const jwt = await appJwt(this.env.APP_ID, this.env.APP_PRIVATE_KEY)
+    const token = await installationToken(jwt, this.env.MAINTAINER)
+    return isSponsoredBy(token, this.env.MAINTAINER, account.login)
+  })
 
-  isSponsor(account: Account): Promise<boolean> {
-    return this.core().isSponsor(account, Date.now())
+  isSponsor(account: Account) {
+    return this.core.isSponsor(account, Date.now())
   }
-
-  record(account: Account, active: boolean): Promise<void> {
-    return this.core().record(account, active)
+  record(account: Account, active: boolean) {
+    return this.core.record(account, active)
   }
 }
 
-function installation(env: Env, id: number): DurableObjectStub<Installation> {
-  return env.INSTALLATIONS.get(env.INSTALLATIONS.idFromName(String(id)))
-}
+const ownerName = (repo: string) => repo.split("/")[0] ?? ""
+const deviceOwner = (env: Env) => owner(env, "__cli_auth")
 
-async function githubWebhook(request: Request, env: Env): Promise<Response> {
+async function githubWebhook(request: Request, env: Env) {
   const body = await request.text()
-  if (!(await verify(env.WEBHOOK_SECRET, body, request.headers.get("X-Hub-Signature-256")))) {
-    return new Response("bad signature", { status: 401 })
+  if (
+    !(await verify(
+      env.GITHUB_WEBHOOK_SECRET ?? env.WEBHOOK_SECRET,
+      body,
+      request.headers.get("X-Hub-Signature-256"),
+    ))
+  ) {
+    throw new RequestError(401, "Invalid webhook signature")
   }
+  const data = parseJson(body)
   const event = request.headers.get("X-GitHub-Event")
   if (event === "workflow_run") {
-    const parsed = parseWorkflowRun(body)
+    const parsed = WorkflowEvent.safeParse(data)
     const delivery = request.headers.get("X-GitHub-Delivery")
-    if (parsed && delivery)
-      await installation(env, parsed.installation).enqueueFanout(delivery, parsed)
-  } else if (event === "installation") {
-    const payload = InstallationEvent.safeParse(parseJson(body))
-    if (payload.success) {
-      const {
+    if (!parsed.success || !delivery) throw new RequestError(400, "Invalid workflow run delivery")
+    const { installation, repository, workflow_run } = parsed.data
+    await owner(env, repository.owner.login).workflow(
+      delivery,
+      runRecord(repository.full_name, workflow_run),
+      installation.id,
+      repository.private,
+    )
+  } else if (event === "installation" || event === "installation_repositories") {
+    const parsed = InstallationEvent.safeParse(data)
+    if (parsed.success) {
+      const { action, installation, repositories, repositories_added, repositories_removed } =
+        parsed.data
+      await owner(env, installation.account.login).changeInstallation(
+        installation.id,
         action,
-        installation: { id },
-      } = payload.data
-      const stub = installation(env, id)
-      if (action === "deleted") await stub.deleteInstallation()
-      else if (action === "suspend") await stub.suspend()
-      else await stub.unsuspend()
-    }
-  } else if (event === "installation_repositories") {
-    const payload = InstallationRepositoriesEvent.safeParse(parseJson(body))
-    if (payload.success) {
-      const stub = installation(env, payload.data.installation.id)
-      if (payload.data.action === "removed") {
-        await stub.removeRepositories(payload.data.repositories_removed.map((repo) => repo.id))
-      } else {
-        await stub.addRepositories(payload.data.repositories_added.map((repo) => repo.id))
-      }
+        repositories_added ?? repositories_removed ?? repositories ?? [],
+      )
     }
   } else if (event === "github_app_authorization") {
-    const payload = AuthorizationEvent.safeParse(parseJson(body))
-    if (payload.success) await user(env, payload.data.sender.id).revokeAuthorization()
+    const parsed = z.object({ action: z.literal("revoked"), sender: AccountSchema }).safeParse(data)
+    if (parsed.success) await user(env, parsed.data.sender.id).revokeAuthorization()
   }
   return new Response(null, { status: 202 })
 }
 
-async function sponsorsWebhook(request: Request, env: Env): Promise<Response> {
+async function sponsorsWebhook(request: Request, env: Env) {
   const body = await request.text()
   if (
     !(await verify(env.SPONSORS_WEBHOOK_SECRET, body, request.headers.get("X-Hub-Signature-256")))
   ) {
-    return new Response("bad signature", { status: 401 })
+    throw new RequestError(401, "Invalid webhook signature")
   }
-  const payload = SponsorshipEvent.safeParse(parseJson(body))
-  if (payload.success) {
-    const { sponsor } = payload.data.sponsorship
-    await env.SPONSORS.get(env.SPONSORS.idFromName("global")).record(
-      { id: sponsor.id, login: sponsor.login },
-      payload.data.action !== "cancelled",
-    )
-  }
+  const parsed = z
+    .object({ action: z.string(), sponsorship: z.object({ sponsor: AccountSchema }) })
+    .safeParse(parseJson(body))
+  if (parsed.success)
+    await sponsors(env).record(parsed.data.sponsorship.sponsor, parsed.data.action !== "cancelled")
   return new Response(null, { status: 202 })
 }
 
-function redirect(location: string, cookies: string[] = []): Response {
-  const headers = new Headers({ Location: location, ...NOINDEX_HEADERS })
+async function statusApi(request: Request, env: Env, url: URL) {
+  const identity = await authenticate(request, env)
+  const repo = url.searchParams.get("repo") ?? undefined
+  const sha = url.searchParams.get("sha")?.toLowerCase()
+  if (
+    (repo !== undefined && !validRepo(repo)) ||
+    (sha !== undefined && (!repo || !SHA.test(sha)))
+  ) {
+    throw new RequestError(400, "Expected OWNER/REPO and an optional 7 to 40 digit hex SHA")
+  }
+  const names = repo ? [ownerName(repo)] : await user(env, identity.userId).statusOwners()
+  const results = await Promise.all(
+    names.map((name) => owner(env, name).status(identity.userId, repo, sha)),
+  )
+  if (results.some((result) => "denied" in result))
+    throw new RequestError(403, "You do not have read access to this repository")
+  return json({
+    commits: results
+      .flatMap((result) => ("commits" in result ? result.commits : []))
+      .toSorted((a, b) => b.updated_at - a.updated_at)
+      .slice(0, 20),
+  })
+}
+
+function redirect(location: string, cookies: string[] = []) {
+  const headers = new Headers({ Location: location, ...NOINDEX_HEADERS, ...NO_STORE })
   for (const cookie of cookies) headers.append("Set-Cookie", cookie)
   return new Response(null, { status: 303, headers })
 }
 
-function signIn(env: Env): Response {
+function returnPath(value: string | null): string {
+  if (!value?.startsWith("/cli/verify")) return "/account"
+  const url = new URL(value, "https://lookout.invalid")
+  if (url.pathname !== "/cli/verify") return "/account"
+  const code = url.searchParams.get("code")
+  return code && USER_CODE.test(code) ? `/cli/verify?code=${code}` : "/cli/verify"
+}
+
+function signIn(env: Env, next: string) {
   const state = crypto.randomUUID()
   const url = new URL("https://github.com/login/oauth/authorize")
   url.searchParams.set("client_id", env.CLIENT_ID)
   url.searchParams.set("redirect_uri", `${env.PUBLIC_URL}/callback`)
   url.searchParams.set("state", state)
   return redirect(url.toString(), [
-    `${STATE_COOKIE}=${state}; Path=/callback; HttpOnly; Secure; SameSite=Lax; Max-Age=600`,
+    `${STATE_COOKIE}=${state}.${encodeURIComponent(next)}; Path=/callback; HttpOnly; Secure; SameSite=Lax; Max-Age=600`,
   ])
 }
 
-async function callback(request: Request, env: Env): Promise<Response> {
-  const params = new URL(request.url).searchParams
-  const code = params.get("code")
-  const state = params.get("state")
-  if (!code || !state || state !== cookieValue(request, STATE_COOKIE)) return redirect("/signin")
-  let tokens: OAuthTokens
+async function callback(request: Request, env: Env, url: URL) {
+  const code = url.searchParams.get("code")
+  const state = url.searchParams.get("state")
+  const [saved, next] = (cookieValue(request, STATE_COOKIE) ?? "").split(".")
+  if (!code || !state || saved !== state) return redirect("/signin")
   try {
-    tokens = await exchangeCode(env.CLIENT_ID, env.CLIENT_SECRET, code)
-  } catch {
-    return signInError("GitHub did not return a token. Try again.", 400)
-  }
-  let account: Account
-  let installations: StoredInstallation[]
-  try {
-    ;[account, installations] = await Promise.all([
+    const tokens = await exchangeCode(env.CLIENT_ID, env.CLIENT_SECRET, code)
+    const [account, installations] = await Promise.all([
       getUser(tokens.accessToken),
       listUserInstallations(tokens.accessToken),
     ])
+    await user(env, account.id).signIn(account, tokens, installations, Date.now())
+    return redirect(returnPath(decodeURIComponent(next ?? "")), [
+      await sessionCookie(env.SESSION_SECRET, {
+        login: account.login,
+        userId: account.id,
+        exp: Date.now() + SESSION_SECONDS * 1000,
+      }),
+      `${STATE_COOKIE}=; Path=/callback; HttpOnly; Secure; SameSite=Lax; Max-Age=0`,
+    ])
   } catch {
-    return signInError("GitHub did not answer as expected. Try again.", 502)
-  }
-  await user(env, account.id).signIn(account, tokens, installations)
-  return redirect("/account", [
-    await sessionCookie(env.SESSION_SECRET, {
-      login: account.login,
-      userId: account.id,
-      exp: Date.now() + SESSION_SECONDS * 1000,
-    }),
-    `${STATE_COOKIE}=; Path=/callback; HttpOnly; Secure; SameSite=Lax; Max-Age=0`,
-  ])
-}
-
-function signInError(message: string, status: number): Response {
-  return htmlResponse(
-    errorPage(
-      null,
-      "Sign-in failed",
-      message,
-      html`<a class="btn dark" href="/signin">${icon("github")}Sign in with GitHub</a>`,
-    ),
-    status,
-  )
-}
-
-const DONE = new Map<string, Flash>([
-  ["endpoint", { tone: "ok", text: "The endpoint was saved." }],
-  [
-    "subscribed",
-    { tone: "ok", text: "Subscribed. Runs from this installation will go to your daemon." },
-  ],
-  [
-    "unsubscribed",
-    { tone: "ok", text: "Unsubscribed. Waiting deliveries for this installation were cancelled." },
-  ],
-  ["retry", { tone: "ok", text: "Failed deliveries are being retried now." }],
-  ["retry-none", { tone: "ok", text: "No delivery was waiting for a retry." }],
-  [
-    "disconnected",
-    { tone: "ok", text: "Your daemon was disconnected and its subscriptions were removed." },
-  ],
-])
-
-async function accountView(env: Env, session: Session, flash: Flash | null): Promise<Response> {
-  const stub = user(env, session.userId)
-  const entries = await stub.installations()
-  const [usage, overview, rows] = await Promise.all([
-    stub.usage(ownerOf(session)),
-    stub.overview(),
-    Promise.all(
-      entries.map(async (entry): Promise<AccountEntry> => ({
-        installation: entry,
-        ...(await installation(env, entry.id).isSubscribed(session.userId)),
-      })),
-    ),
-  ])
-  return htmlResponse(accountPage(session.login, usage, overview, rows, flash), 200, {
-    "Cache-Control": "no-store",
-  })
-}
-
-function ownerOf(session: Session): Account {
-  return { id: session.userId, login: session.login }
-}
-
-function endpointOf(value: string): string | null {
-  try {
-    const url = new URL(value)
-    return url.protocol === "https:" && value.length <= 500 ? url.toString() : null
-  } catch {
-    return null
-  }
-}
-
-async function accountAction(request: Request, env: Env, action: string): Promise<Response> {
-  if (!sameOrigin(request, env.PUBLIC_URL))
-    return new Response("cross-site request", { status: 403 })
-  const session = await readCookieSession(request, env.SESSION_SECRET, Date.now())
-  if (!session) {
     return htmlResponse(
       errorPage(
         null,
-        "Your session expired",
-        "Sign-ins last 8 hours. Sign in again to continue.",
-        html`<a class="btn dark" href="/signin">${icon("github")}Sign in with GitHub</a>`,
+        "Sign-in failed",
+        "GitHub sign-in could not be completed. Try signing in again.",
       ),
-      401,
+      502,
+      NO_STORE,
     )
   }
-  const form = await request.formData()
-  const field = (name: string) => {
-    const value = form.get(name)
-    return typeof value === "string" ? value.trim() : ""
+}
+
+async function deviceApi(request: Request, env: Env, path: string) {
+  const body = parseJson(await request.text())
+  if (path.endsWith("/start")) {
+    const input = z.object({ label: Label.optional() }).safeParse(body ?? {})
+    if (!input.success) throw new RequestError(400, "Enter a device label of up to 80 characters")
+    const device = await deviceOwner(env).startDevice(input.data.label ?? "CLI")
+    if (!device) throw new RequestError(429, "Too many sign-in requests. Try again shortly")
+    return json({ ...device, verification_uri: new URL("/cli/verify", env.PUBLIC_URL).toString() })
   }
-  const owner = ownerOf(session)
-  const stub = user(env, owner.id)
-  switch (action) {
-    case "endpoint": {
-      const endpoint = endpointOf(field("endpoint"))
-      if (!endpoint) {
-        return htmlResponse(
-          errorPage(
-            session.login,
-            "The endpoint must use https",
-            "Enter the full HTTPS URL of your daemon, ending in /relay.",
-            html`<a class="btn" href="/account">Back to my account</a>`,
-          ),
-          400,
-        )
-      }
-      const { secret, created } = await stub.setEndpoint(owner, endpoint)
-      if (!created) return redirect("/account?done=endpoint")
-      return htmlResponse(secretPage(session.login, secret, endpoint, false), 200, {
-        "Cache-Control": "no-store",
-      })
-    }
-    case "test":
-      return accountView(env, session, pingMessage(await stub.ping()))
-    case "retry":
-      return redirect(`/account?done=${(await stub.retryNow()) > 0 ? "retry" : "retry-none"}`)
-    case "rotate": {
-      const { secret, endpoint } = await stub.rotate(owner)
-      return htmlResponse(secretPage(session.login, secret, endpoint, true), 200, {
-        "Cache-Control": "no-store",
-      })
-    }
-    case "disconnect":
-      await stub.disconnect()
-      return redirect("/account?done=disconnected")
-    case "subscribe":
-    case "unsubscribe": {
-      const entries = await stub.installations()
-      const chosen = entries.find((entry) => String(entry.id) === field("installation"))
-      if (!chosen) {
-        return htmlResponse(
-          errorPage(
-            session.login,
-            "Installation unavailable",
-            "Choose an installation your GitHub account can access. Sign in again if you just installed the App.",
-            html`<a class="btn" href="/account">Back to my account</a>`,
-          ),
-          403,
-        )
-      }
-      const selected = installation(env, chosen.id)
-      if (action === "unsubscribe") {
-        await selected.unsubscribe(owner.id)
-        return redirect("/account?done=unsubscribed")
-      }
-      if ((await selected.subscribe(owner, chosen.account)) !== null)
-        return redirect("/account?done=subscribed")
-      return accountView(env, session, {
-        tone: "attention",
-        text: "To subscribe, save your daemon endpoint and check that the installation is active. Sign in again to update your GitHub access.",
-      })
-    }
-    default:
-      return new Response("not found", { status: 404 })
+  const input = z.object({ device_code: DeviceCode }).safeParse(body)
+  if (!input.success) throw new RequestError(400, "Invalid device code")
+  return json(await deviceOwner(env).pollDevice(input.data.device_code))
+}
+
+function verifySignIn(code: string) {
+  return redirect(`/signin?return=${encodeURIComponent(returnPath(`/cli/verify?code=${code}`))}`)
+}
+
+async function verifyCli(request: Request, env: Env, url: URL, session: Session | null) {
+  const value =
+    request.method === "POST"
+      ? (await request.formData()).get("code")
+      : url.searchParams.get("code")
+  const code = typeof value === "string" ? value.trim().toUpperCase() : ""
+  if (!session) return verifySignIn(code)
+  const device = USER_CODE.test(code) ? await deviceOwner(env).deviceInfo(code) : null
+  if (request.method === "POST" && device) {
+    const approved = await deviceOwner(env).approveDevice(code, session.userId)
+    return htmlResponse(
+      verifyPage(
+        session.login,
+        "",
+        null,
+        approved
+          ? "CLI approved. Return to your terminal."
+          : "Approval failed. Check your active tokens and try again.",
+        approved,
+      ),
+      approved ? 200 : 409,
+      NO_STORE,
+    )
   }
+  return htmlResponse(
+    verifyPage(
+      session.login,
+      code,
+      device?.label ?? null,
+      code && !device ? "This code is invalid, expired, or already approved." : null,
+      false,
+    ),
+    200,
+    NO_STORE,
+  )
+}
+
+async function accountAction(request: Request, env: Env, session: Session, path: string) {
+  const account = user(env, session.userId)
+  if (path === "/account/disconnect") {
+    await account.disconnect()
+    return redirect("/", [clearCookie])
+  }
+  if (path === "/account/tokens/revoke-all") {
+    await account.revokeAllTokens()
+    return redirect("/account")
+  }
+  if (path === "/account/tokens/revoke") {
+    const id = (await request.formData()).get("id")
+    if (typeof id !== "string" || !TokenId.test(id))
+      throw new RequestError(400, "Invalid CLI token ID")
+    await account.revokeToken(id)
+    return redirect("/account")
+  }
+  if (path === "/account/tokens/create") {
+    const label = Label.safeParse((await request.formData()).get("label"))
+    if (!label.success) throw new RequestError(400, "Enter a token label of up to 80 characters")
+    const result = await account.createToken(label.data)
+    if (!result)
+      return htmlResponse(
+        errorPage(
+          session.login,
+          "Token unavailable",
+          "Sign in again or revoke an existing token. You can keep up to 20 CLI tokens.",
+        ),
+        409,
+        NO_STORE,
+      )
+    return htmlResponse(secretPage(session.login, result.token), 200, NO_STORE)
+  }
+  throw new RequestError(404, "Page not found")
+}
+
+async function route(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url)
+  const path = url.pathname
+  if (request.method === "POST") {
+    if (path === "/github") return githubWebhook(request, env)
+    if (path === "/sponsors") return sponsorsWebhook(request, env)
+    if (path === "/api/cli/login/start" || path === "/api/cli/login/poll") {
+      if (request.headers.has("Origin") && !sameOrigin(request, env.PUBLIC_URL))
+        throw new RequestError(403, "Cross-site request")
+      return deviceApi(request, env, path)
+    }
+    if (!sameOrigin(request, env.PUBLIC_URL)) throw new RequestError(403, "Cross-site request")
+    if (path === "/signout") return redirect("/", [clearCookie])
+    const session = await readCookieSession(request, env.SESSION_SECRET, Date.now())
+    if (path === "/cli/verify") return verifyCli(request, env, url, session)
+    if (!session) return redirect("/signin")
+    return accountAction(request, env, session, path)
+  }
+
+  if (request.method !== "GET" && request.method !== "HEAD")
+    throw new RequestError(405, "Method not allowed")
+  if (path === "/ws/wait" && request.method === "GET") {
+    const repo = url.searchParams.get("repo") ?? ""
+    if (!validRepo(repo)) {
+      await authenticate(request, env)
+      throw new RequestError(400, "Expected repo=OWNER/REPO")
+    }
+    return owner(env, ownerName(repo)).fetch(request)
+  }
+  if (path === "/api/status" && request.method === "GET") return statusApi(request, env, url)
+  if (path === "/api/cli/whoami" && request.method === "GET") {
+    const { login, userId } = await authenticate(request, env)
+    return json({ login, user_id: userId })
+  }
+
+  const publicUrl = env.PUBLIC_URL.replace(/\/+$/, "")
+  const free = Number(env.FREE_COMPLETED_PER_WEEK)
+  const delayMinutes = Math.round(Number(env.DELAY_SECONDS) / 60)
+  if (path === "/style.css") return asset(STYLE, "text/css; charset=utf-8")
+  if (path === "/app.js") return asset(SCRIPT, "text/javascript; charset=utf-8")
+  if (path === "/robots.txt") return asset(robotsTxt(publicUrl), TEXT, DOCUMENT_CACHE)
+  if (path === "/sitemap.xml")
+    return asset(sitemapXml(publicUrl), "application/xml; charset=utf-8", DOCUMENT_CACHE)
+  if (path === "/llms.txt")
+    return asset(llmsTxt(publicUrl, free, delayMinutes), TEXT, DOCUMENT_CACHE)
+  if (path === "/favicon.svg") return asset(FAVICON, "image/svg+xml; charset=utf-8", IMAGE_CACHE)
+  if (path === "/apple-touch-icon.png") return asset(appleTouchIcon, "image/png", IMAGE_CACHE)
+  if (path === "/og/index.png") return asset(ogIndex, "image/png", IMAGE_CACHE)
+  if (path === "/signin") return signIn(env, returnPath(url.searchParams.get("return")))
+  if (path === "/setup") return redirect("/account")
+  if (path === "/callback") return callback(request, env, url)
+  const session = await readCookieSession(request, env.SESSION_SECRET, Date.now())
+  if (path === "/")
+    return htmlResponse(
+      homePage({ free, delayMinutes, login: session?.login ?? null, publicUrl }),
+      200,
+      {
+        Link: `<${publicUrl}/sitemap.xml>; rel="sitemap"; type="application/xml", <${publicUrl}/llms.txt>; rel="describedby"; type="text/plain"`,
+      },
+    )
+  if (path === "/cli/verify") return verifyCli(request, env, url, session)
+  if (path === "/account") {
+    if (!session) return redirect("/signin")
+    const account = user(env, session.userId)
+    const [tokens, usage] = await Promise.all([account.listTokens(), account.usage()])
+    return htmlResponse(accountPage(session.login, usage, tokens), 200, NO_STORE)
+  }
+  return htmlResponse(
+    errorPage(session?.login ?? null, "Page not found", "There is nothing at this address."),
+    404,
+  )
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url)
-    const path = url.pathname
-    if (request.method === "POST") {
-      if (path === "/github") return githubWebhook(request, env)
-      if (path === "/sponsors") return sponsorsWebhook(request, env)
-      if (path === "/signout") {
-        if (!sameOrigin(request, env.PUBLIC_URL))
-          return new Response("cross-site request", { status: 403 })
-        return redirect("/", [clearCookie])
-      }
-      if (path.startsWith("/account/"))
-        return accountAction(request, env, path.slice("/account/".length))
-      return new Response("not found", { status: 404 })
+    try {
+      return await route(request, env)
+    } catch (error) {
+      return errorResponse(error)
     }
-    if (request.method !== "GET" && request.method !== "HEAD") {
-      return new Response("method not allowed", { status: 405 })
-    }
-    const publicUrl = env.PUBLIC_URL.replace(/\/+$/, "")
-    const free = Number(env.FREE_COMPLETED_PER_WEEK)
-    const delayMinutes = Math.round(Number(env.DELAY_SECONDS) / 60)
-    if (path === "/style.css") return asset(STYLE, "text/css; charset=utf-8")
-    if (path === "/app.js") return asset(SCRIPT, "text/javascript; charset=utf-8")
-    if (path === "/robots.txt") return asset(robotsTxt(publicUrl), TEXT, DOCUMENT_CACHE)
-    if (path === "/sitemap.xml") return asset(sitemapXml(publicUrl), XML, DOCUMENT_CACHE)
-    if (path === "/llms.txt")
-      return asset(llmsTxt(publicUrl, free, delayMinutes), TEXT, DOCUMENT_CACHE)
-    if (path === "/favicon.svg") return asset(FAVICON, "image/svg+xml; charset=utf-8", IMAGE_CACHE)
-    if (path === "/apple-touch-icon.png") return asset(appleTouchIcon, "image/png", IMAGE_CACHE)
-    if (path === "/og/index.png") return asset(ogIndex, "image/png", IMAGE_CACHE)
-    if (path === "/setup" || path === "/signin") return signIn(env)
-    if (path === "/callback") return callback(request, env)
-    const session = await readCookieSession(request, env.SESSION_SECRET, Date.now())
-    if (path === "/") {
-      return htmlResponse(
-        homePage({ free, delayMinutes, login: session?.login ?? null, publicUrl }),
-        200,
-        {
-          Link: `<${publicUrl}/sitemap.xml>; rel="sitemap"; type="application/xml", <${publicUrl}/llms.txt>; rel="describedby"; type="text/plain"`,
-        },
-      )
-    }
-    if (path === "/account") {
-      if (!session) return signIn(env)
-      return accountView(env, session, DONE.get(url.searchParams.get("done") ?? "") ?? null)
-    }
-    return htmlResponse(
-      errorPage(
-        session?.login ?? null,
-        "Page not found",
-        "There is nothing at this address.",
-        html`<a class="btn" href="/">Go to the top page</a>
-          <a class="btn primary" href="${INSTALL_URL}">${icon("github")}Install the GitHub App</a>`,
-      ),
-      404,
-    )
   },
 } satisfies ExportedHandler<Env>

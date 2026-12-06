@@ -2,31 +2,31 @@
 
 ## Commands
 
-- Check everything: `nix develop --command make check` (rustfmt and nixfmt check, clippy, Lean build of the generated model, generated files committed, cargo test).
-- Audit the theorems: `nix develop --command make audit`, on the developer's machine after a change to `src/model.rs`.
+- Check everything: `nix develop --command make check` (rustfmt and nixfmt check, clippy, Lean build, generated TypeScript drift check, cargo test, and `relay/` Vite+ check and tests).
+- Audit the theorems: `nix develop --command make audit`, on the developer's machine after a change to `lean/Lookout/Model.lean`.
 - Format: `nix develop --command make format`.
-- Build the package: `nix build`.
-- Release: `gh workflow run release.yml --ref master -f version_bump=patch` (GitHub Release with the binaries `gh extension install` uses).
+- Build the CLI package: `nix build`.
+- Deploy the hosted Worker: `gh workflow run deploy.yml --ref master`.
+- Release CLI binaries: `gh workflow run release.yml --ref master -f version_bump=patch` (GitHub Release with the binaries `gh extension install` uses).
 
 ## Layout
 
-- `src/model.rs`: the Lean model (`leanfran::lean!`) and its theorems. `build.rs` generates Rust from it; the generated Lean is in `lean/` and the cache in `.leanfran/`. Commit both after changing the model.
-- `src/engine.rs`: takes in runs, evaluates commits with `model::verdict`, runs hooks with `model::cond_matches`.
-- `src/server.rs`: `POST /github` (GitHub App webhook, `X-Hub-Signature-256`), `POST /relay` (relay, `X-Lookout-Signature-256`), the Unix socket for `wait` and `status`, and `GET /api/wait` and `GET /api/status` on `api_listen` for clients on other hosts.
-- `src/catchup.rs`: the catch-up at startup (`/user/repos` sorted by push, then `/repos/{repo}/actions/runs`), active-workflow checks, and the GitHub API fetcher used by fallback polling.
-- `src/poll.rs`: singleflight fallback polling (`GET /repos/{repo}/actions/runs?head_sha={sha}` with `ETag` / `If-None-Match` and exponential backoff) for repositories without webhook coverage.
-- `src/store.rs`: SQLite state.
-- `tests/serve.rs`: runs the binary with signed deliveries and a fake GitHub API.
+- `lean/Lookout/Model.lean`: standalone Lean 4 verdict model and theorems. Compiled to `relay/src/_lean/Lookout/Model.ts` via `leanfran-typescript project generate --lake-dir lean --output-dir relay/src/_lean --modules Lookout.Model`. Commit generated files after changing the model.
+- `audit/Audit/Model.lean`: runs `#assay` on `latest`, `verdict`, and `passedConclusion`; `make audit` fails on a hole.
+- `relay/src/index.ts`: Cloudflare Worker entry point (`POST /github`, `POST /sponsors`, `GET /ws/wait`, `GET /api/status`, `GET /api/cli/whoami`, CLI device auth `/api/cli/login/*` and `/cli/verify`, and web UI `/`, `/account`, `/signin`, `/callback`).
+- `relay/src/owner.ts`: `Owner` Durable Object (WebSocket Hibernation wait, 14-day run state, GitHub App installation cache, shared `ETag` 304 polling with `15s -> 30s -> 60s` backoff for external public repos, and CLI device auth codes under `"__cli_auth"`).
+- `relay/src/user.ts`: `User` Durable Object (GitHub OAuth tokens + refresh, 24-hour private repo read-access cache, weekly quota, and up to 20 hashed named CLI tokens).
+- `relay/src/core.ts`: `Sponsors` Durable Object core and storage interfaces.
+- `relay/src/views/`: HTML views (`home.ts`, `account.ts`) and SEO routes (`seo.ts`).
+- `src/main.rs` and `src/config.rs`: thin Rust CLI (`login`, `wait`, `status`) connecting to `lookout.conao3.com` over HTTPS and WebSocket.
+- `tests/cli.rs`: CLI integration tests against a local mock HTTP/WebSocket server.
 
-## Lean and Rust
+## Lean and TypeScript
 
-Lean owns the decisions; Rust owns I/O.
+Lean owns the commit verdict decisions; TypeScript owns Worker I/O and Durable Object state.
 
 | Function | Property | Theorems |
 |---|---|---|
 | `latest` | keeps, for every run id, an attempt at least as new as every attempt of that id, and keeps only such attempts | `latest_complete`, `latest_sound` |
 | `verdict` | success, failure, approval-needed and no CI happen exactly when their conditions hold; a running attempt keeps the commit pending | `verdict_succeeded_iff`, `verdict_failed_iff`, `verdict_actionRequired_iff`, `verdict_noCi_iff`, `verdict_pending_of_running` |
 | `passedConclusion` | the passing conclusions are `success`, `skipped` and `neutral` | `passedConclusion_iff` |
-| `condMatches` | a hook matches exactly when every condition holds | `condMatches_iff` |
-
-`audit/Audit/Model.lean` runs `#assay` on the four functions; `make audit` fails on a hole. `globMatch` is covered through `condMatches_iff` and has `globMatch_star` and `globMatch_exact`.

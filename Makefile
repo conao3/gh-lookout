@@ -3,8 +3,9 @@ check:
 	nix fmt -- --ci
 	cargo clippy --all-targets -- -D warnings
 	lake -d lean build --wfail
-	git diff --exit-code -- .leanfran lean
-	test -z "$$(git ls-files --others --exclude-standard -- .leanfran lean)"
+	@dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+		leanfran-typescript project generate --lake-dir lean --output-dir "$$dir" --modules Lookout.Model && \
+		diff -u relay/src/_lean/Lookout/Model.ts "$$dir/Lookout/Model.ts"
 	cargo test
 	cd relay && vp install --frozen-lockfile && vp run check
 

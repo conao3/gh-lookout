@@ -1,218 +1,29 @@
-import type { DeliveryRecord, Overview, Usage } from "../core.ts"
 import { type Html, INSTALL_URL, html, icon, layout } from "../html.ts"
-import type { StoredInstallation } from "../github.ts"
-
-export interface Flash {
-  tone: "ok" | "attention" | "bad"
-  text: string
-}
-
-export interface AccountEntry {
-  installation: StoredInstallation
-  state: "active" | "suspended" | "deleted"
-  version: number | null
-}
+import type { CliToken, Usage } from "../user.ts"
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-const pad = (value: number) => String(value).padStart(2, "0")
-const n = (value: number) => value.toLocaleString("en-US")
-
-export function utcTime(ms: number): string {
-  const d = new Date(ms)
-  return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`
-}
-
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+const n = (value: number) => value.toLocaleString("en-US")
 
 export function weekEnds(week: string): string {
   const next = new Date(Date.parse(`${week}T00:00:00Z`) + 7 * 86_400_000)
   return `${DAYS[next.getUTCDay()]} ${MONTHS[next.getUTCMonth()]} ${next.getUTCDate()}`
 }
 
-export function flashBox(flash: Flash): Html {
-  return html`<div class="flash ${flash.tone}" role="status">
-    ${icon(flash.tone === "ok" ? "check" : "alert")}
-    <div>${flash.text}</div>
+function dateLabel(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10)
+}
+
+function flashBox(tone: "ok" | "attention" | "bad", text: string): Html {
+  return html`<div class="flash ${tone}" role="status">
+    ${icon(tone === "ok" ? "check" : "alert")}
+    <div>${text}</div>
   </div>`
 }
 
-function statusLabel(status: string): Html {
-  const tone = status === "completed" ? "ok" : status === "in_progress" ? "attention" : "gray"
-  return html`<span class="label ${tone}">${status}</span>`
-}
-
-function resultCell(record: DeliveryRecord): Html {
-  switch (record.result) {
-    case "delivered":
-      return html`delivered`
-    case "queued":
-      return record.dueAt > record.receivedAt
-        ? html`<span class="label attention">due ${utcTime(record.dueAt).slice(-8, -3)}</span>`
-        : html`<span class="label gray">sending</span>`
-    case "retrying":
-      return html`<span class="label bad">retrying, ${record.attempts} tries</span>`
-    case "cancelled":
-      return html`<span class="label gray">cancelled</span>`
-    default:
-      return html`<span class="label bad">dropped</span>`
-  }
-}
-
-function recordsTable(records: DeliveryRecord[], delayMinutes: number): Html {
-  if (records.length === 0) {
-    return html`<div class="empty">Deliveries from your subscriptions will appear here.</div>`
-  }
-  return html`<div class="table-wrap">
-    <table class="dt dl">
-      <thead>
-        <tr>
-          <th>Workflow</th>
-          <th>Status</th>
-          <th>Delay</th>
-          <th>Result</th>
-          <th class="r">Received</th>
-        </tr>
-      </thead>
-      <tbody>
-        ${records.map(
-          (r) =>
-            html`<tr>
-              <td>
-                <div class="t">${r.workflow || "workflow"}</div>
-                <div class="s"><span>${r.repo}</span><span>${r.sha.slice(0, 7)}</span></div>
-              </td>
-              <td>${statusLabel(r.status)}</td>
-              <td>${r.delayed ? `${delayMinutes} min` : "none"}</td>
-              <td>${resultCell(r)}</td>
-              <td class="r time num">${utcTime(r.receivedAt)} UTC</td>
-            </tr>`,
-        )}
-      </tbody>
-    </table>
-  </div>`
-}
-
-function daemonSection({ endpoint, queue }: Overview): Html {
-  return html`<section class="sec">
-    <div class="subhead"><h3>Your daemon</h3></div>
-    <div class="rows">
-      <form class="rowi" method="post" action="/account/endpoint">
-        <div>
-          <label class="b" for="endpoint">Endpoint</label>
-          <p>The HTTPS URL that receives signed <code>POST /relay</code> requests.</p>
-        </div>
-        <div class="ctrl">
-          <input
-            id="endpoint"
-            class="mono"
-            type="url"
-            name="endpoint"
-            required
-            pattern="https://.*"
-            maxlength="500"
-            placeholder="https://machine.tailnet.ts.net:10000/relay"
-            autocomplete="off"
-            value="${endpoint}"
-          />
-          <button class="btn primary" type="submit">Save endpoint</button>
-        </div>
-      </form>
-      ${
-        endpoint
-          ? html`<div class="rowi">
-              <div>
-                <b
-                  ><span class="dot ${queue.failing ? "bad" : "idle"}"></span
-                  >${queue.failing ? "Not answering" : "Delivery queue"}</b
-                >
-                <p>
-                  ${queue.size === 0 ? "No deliveries waiting." : `${n(queue.size)} waiting${queue.nextAt === null ? "" : `, next at ${utcTime(queue.nextAt)} UTC`}.`}
-                </p>
-              </div>
-              <div class="ctrl">
-                <form class="inline" method="post" action="/account/test">
-                  <button class="btn" type="submit">Send a test delivery</button>
-                </form>
-                <form class="inline" method="post" action="/account/retry">
-                  <button class="btn" type="submit" ${queue.failing ? "" : "disabled"}>
-                    Retry now
-                  </button>
-                </form>
-              </div>
-            </div>`
-          : ""
-      }
-    </div>
-  </section>`
-}
-
-function installationSection(entries: AccountEntry[], endpoint: string | null): Html {
-  return html`<section class="sec">
-    <div class="subhead"><h3>Installations</h3></div>
-    ${
-      entries.length === 0
-        ? html`<div class="box">
-            <div class="box-body">
-              <p>
-                Your GitHub account has no accessible installations. If the App is already
-                installed, sign in again to update the list.
-              </p>
-              <div class="form-actions">
-                <a class="btn" href="${INSTALL_URL}">${icon("github")}Install the GitHub App</a>
-                <a class="btn" href="/signin">Sign in again</a>
-              </div>
-            </div>
-          </div>`
-        : html`<div class="rows">
-            ${entries.map(({ installation, state, version }) => {
-              const subscribed = version !== null
-              return html`<div class="rowi">
-                <div>
-                  <b>${installation.account.login}</b>
-                  <p>
-                    ${installation.allRepositories ? "All repositories" : "Selected repositories"}${state === "suspended" ? " (suspended)" : ""}
-                  </p>
-                </div>
-                <div class="ctrl">
-                  ${
-                    state === "deleted"
-                      ? html`<span class="label gray">Uninstalled</span>`
-                      : html`
-                          ${!endpoint && !subscribed ? html`<a href="#endpoint">Save an endpoint to subscribe</a>` : ""}
-                          <form
-                            class="inline"
-                            method="post"
-                            action="/account/${subscribed ? "unsubscribe" : "subscribe"}"
-                          >
-                            <input type="hidden" name="installation" value="${installation.id}" />
-                            <button
-                              class="btn"
-                              type="submit"
-                              ${subscribed || (endpoint && state === "active") ? "" : "disabled"}
-                            >
-                              ${subscribed ? "Unsubscribe" : "Subscribe"}
-                            </button>
-                          </form>
-                        `
-                  }
-                </div>
-              </div>`
-            })}
-          </div>`
-    }
-  </section>`
-}
-
-export function accountPage(
-  login: string,
-  usage: Usage,
-  overview: Overview,
-  entries: AccountEntry[],
-  flash: Flash | null,
-) {
+export function accountPage(login: string, usage: Usage, tokens: (CliToken & { id: string })[]) {
   const delayMinutes = Math.round(usage.delaySeconds / 60)
   const over = usage.count > usage.free
-  const subscribed = entries.filter((entry) => entry.version !== null).length
   const planLabel = usage.maintainer
     ? html`<span class="label sponsors">Maintainer</span>`
     : usage.sponsor
@@ -222,39 +33,26 @@ export function accountPage(
     <div class="ph">
       <div class="inst">
         <h1>${login}</h1>
-        ${planLabel} <span class="spacer"></span
-        ><span class="small muted"
-          >${subscribed} of ${entries.length} installations subscribed</span
-        >
+        ${planLabel}
+        <span class="spacer"></span>
+        <a class="btn" href="${INSTALL_URL}">${icon("github")}Configure GitHub App</a>
       </div>
     </div>
-    ${flash ? flashBox(flash) : ""}
     ${
       usage.delayed
         ? html`<div class="flash attention">
             ${icon("alert")}
             <div>
-              <b>Deliveries are ${delayMinutes} minutes late until ${weekEnds(usage.week)}.</b>
+              <b>Results are ${delayMinutes} minutes late until ${weekEnds(usage.week)}.</b>
               Your account passed ${n(usage.free)} completed runs this week.
               <a href="https://github.com/sponsors/conao3">Sponsor conao3</a> to remove the delay.
             </div>
           </div>`
         : ""
     }
-    ${
-      overview.authFailed
-        ? html`<div class="flash attention" role="status">
-            ${icon("alert")}
-            <div>
-              <b>GitHub permissions need attention.</b> <a href="/signin">Sign in again</a> to
-              resume private deliveries.
-            </div>
-          </div>`
-        : ""
-    }
     <div class="stats">
       <div class="stat">
-        <div class="k">This week, all your subscriptions</div>
+        <div class="k">This week</div>
         <div class="hero-num num">
           ${n(usage.count)}<small>of ${n(usage.free)} completed runs</small>
         </div>
@@ -267,7 +65,7 @@ export function accountPage(
         </progress>
         <p class="sub">
           Resets ${weekEnds(usage.week)}, 00:00 UTC.
-          ${usage.sponsor ? "Never delayed." : `Over ${n(usage.free)}, deliveries arrive ${delayMinutes} minutes late.`}
+          ${usage.sponsor ? "Never delayed." : `Over ${n(usage.free)}, results arrive ${delayMinutes} minutes late.`}
         </p>
       </div>
       <div class="stat">
@@ -275,7 +73,7 @@ export function accountPage(
         ${
           usage.maintainer
             ? html`<div class="v">Maintainer</div>
-                <p class="sub">The relay's maintainer is never delayed.</p>`
+                <p class="sub">The service maintainer is never delayed.</p>`
             : usage.sponsor
               ? html`<div class="v">Sponsor</div>
                   <p class="sub">${login} sponsors conao3. There is no delay.</p>`
@@ -287,129 +85,207 @@ export function accountPage(
         }
       </div>
       <div class="stat">
-        <div class="k">Relay secret</div>
-        <div class="v">${usage.hasSecret ? "Set" : "Not set yet"}</div>
+        <div class="k">CLI tokens</div>
+        <div class="v num">${tokens.length} <small class="muted">/ 20 active</small></div>
         <p class="sub">
-          ${
-            usage.hasSecret
-              ? "The relay signs all your deliveries with this secret."
-              : "Created when you save your endpoint."
-          }
+          Run <code>gh lookout login</code> on each machine, or create a named token below.
         </p>
       </div>
     </div>
-    ${daemonSection(overview)} ${installationSection(entries, overview.endpoint)}
+
     <section class="sec">
       <div class="subhead">
-        <h3>Recent deliveries</h3>
-        <span class="small muted">Last ${overview.records.length} of up to 50</span>
+        <h3>CLI tokens</h3>
+        <span class="small muted"
+          >Used by <code>gh lookout wait</code> and <code>status</code></span
+        >
       </div>
-      <div class="box">${recordsTable(overview.records, delayMinutes)}</div>
+      <div class="rows">
+        <form class="rowi" method="post" action="/account/tokens/create">
+          <div>
+            <label class="b" for="token-label">Create a token manually</label>
+            <p>
+              For headless scripts or CI where you prefer passing a token via
+              <code>gh lookout login --with-token</code>.
+            </p>
+          </div>
+          <div class="ctrl">
+            <input
+              id="token-label"
+              type="text"
+              name="label"
+              required
+              maxlength="80"
+              placeholder="workstation"
+              autocomplete="off"
+            />
+            <button class="btn primary" type="submit">Create token</button>
+          </div>
+        </form>
+        ${
+          tokens.length === 0
+            ? html`<div class="empty">
+                No active CLI tokens yet. Run <code>gh lookout login</code> in your terminal.
+              </div>`
+            : tokens.map(
+                (token) =>
+                  html`<div class="rowi">
+                    <div>
+                      <b>${token.label}</b>
+                      <p>
+                        Created ${dateLabel(token.createdAt)}.
+                        ${token.lastUsedAt === null ? "Unused." : `Last used ${dateLabel(token.lastUsedAt)}.`}
+                      </p>
+                    </div>
+                    <div class="ctrl">
+                      <form class="inline" method="post" action="/account/tokens/revoke">
+                        <input type="hidden" name="id" value="${token.id}" />
+                        <button class="btn danger" type="submit" aria-label="Revoke ${token.label}">
+                          Revoke
+                        </button>
+                      </form>
+                    </div>
+                  </div>`,
+              )
+        }
+      </div>
     </section>
+
     <section class="sec">
       <div class="subhead danger"><h3>Danger zone</h3></div>
       <div class="rows dz">
         <div class="rowi">
           <div>
-            <b>Rotate the secret</b>
-            <p>Save the new secret on your daemon to resume deliveries.</p>
+            <b>Revoke all CLI tokens</b>
+            <p>Sign out every terminal using gh-lookout immediately.</p>
           </div>
           <div class="ctrl">
-            <form class="inline" method="post" action="/account/rotate">
-              <button class="btn danger" type="submit" ${usage.hasSecret ? "" : "disabled"}>
-                Rotate secret
+            <form class="inline" method="post" action="/account/tokens/revoke-all">
+              <button class="btn danger" type="submit" ${tokens.length === 0 ? "disabled" : ""}>
+                Revoke all tokens
               </button>
             </form>
           </div>
         </div>
         <div class="rowi">
           <div>
-            <b>Disconnect your daemon</b>
-            <p>
-              Remove your endpoint, subscriptions and GitHub authorization from the relay and cancel
-              waiting deliveries.
-            </p>
+            <b>Disconnect GitHub</b>
+            <p>Clear your GitHub authorization, permission cache, and all CLI tokens.</p>
           </div>
           <div class="ctrl">
             <form class="inline" method="post" action="/account/disconnect">
-              <button class="btn danger" type="submit">Disconnect daemon</button>
+              <button class="btn danger" type="submit">Disconnect GitHub</button>
             </form>
           </div>
         </div>
       </div>
     </section>
   </div>`
-  return layout({ title: "Account | gh-lookout relay", login, body, noindex: true })
+  return layout({ title: "Account | gh-lookout", login, body, noindex: true })
 }
 
-export function secretPage(
-  login: string,
-  secret: string,
-  endpoint: string | null,
-  rotated: boolean,
-) {
+export function secretPage(login: string, token: string) {
   const body = html`<div class="wrap">
     <div class="narrow">
-      ${flashBox({
-        tone: "ok",
-        text: rotated
-          ? "Your relay secret was replaced."
-          : `Your daemon endpoint was saved as ${endpoint}.`,
-      })}
-      <h1>Save the relay secret</h1>
-      <p>The relay shows this secret once and uses it to sign all deliveries to your daemon.</p>
+      ${flashBox("ok", "Your CLI token was created.")}
+      <h1>Save your CLI token</h1>
+      <p>Copy this token now. Lookout stores only its hash and will not show it again.</p>
       <div class="field">
-        <label for="secret">Secret</label>
+        <label for="cli-token">CLI token</label>
         <div class="copy-row">
-          <input id="secret" class="mono" type="text" readonly value="${secret}" />
-          <button class="btn" type="button" data-copy="secret">
+          <input id="cli-token" class="mono" type="text" readonly value="${token}" />
+          <button class="btn" type="button" data-copy="cli-token">
             ${icon("copy")}<span data-copy-label>Copy</span>
           </button>
         </div>
       </div>
       <div class="field">
-        <span class="field-label">Then run on the daemon's host</span>
+        <span class="field-label">Save it on your machine</span>
         <div class="term">
-          <pre
-            id="setup-commands"
-          ><span class="p">$</span> install -m 600 /dev/stdin ~/.config/gh-lookout/relay-secret
-<span class="c">  (paste the secret, then press Ctrl-D)</span>
-<span class="p">$</span> cat &gt;&gt; ~/.config/gh-lookout/config.toml &lt;&lt;EOF
-[relay]
-secret_file = "$HOME/.config/gh-lookout/relay-secret"
-EOF
-<span class="p">$</span> systemctl --user restart gh-lookout</pre>
+          <pre><span class="p">$</span> gh lookout login --with-token
+<span class="c">  (paste the token, then press Ctrl-D)</span></pre>
         </div>
-        <span class="hint"
-          >Skip the second command if your config already has a <code>[relay]</code> section.</span
-        >
       </div>
       <div class="form-actions">
-        ${
-          endpoint
-            ? html`<form class="inline" method="post" action="/account/test">
-                <button class="btn primary" type="submit">Send a test delivery</button>
-              </form>`
-            : ""
-        }
-        <a class="btn" href="/account">Go to my account</a>
+        <a class="btn primary" href="/account">Back to account</a>
       </div>
     </div>
   </div>`
-  return layout({ title: "Save the relay secret | gh-lookout relay", login, body, noindex: true })
+  return layout({ title: "New CLI token | gh-lookout", login, body, noindex: true })
 }
 
-export function errorPage(login: string | null, title: string, message: string, action: Html) {
+export function verifyPage(
+  login: string,
+  code: string,
+  label: string | null,
+  message: string | null,
+  approved: boolean,
+) {
+  const body = html`<div class="wrap">
+    <div class="narrow">
+      ${message ? flashBox(approved ? "ok" : "attention", message) : ""}
+      <h1>Approve CLI</h1>
+      ${
+        approved
+          ? html`<p>You can close this tab and return to your terminal.</p>
+              <div class="form-actions">
+                <a class="btn" href="/account">Manage CLI tokens</a>
+              </div>`
+          : label
+            ? html`<div class="box">
+                <div class="box-body">
+                  <p>
+                    Confirm that your terminal shows <code>${code}</code> for
+                    <strong>${label}</strong>. Approving creates a CLI token for
+                    <strong>${login}</strong>.
+                  </p>
+                  <form method="post" action="/cli/verify">
+                    <input type="hidden" name="code" value="${code}" />
+                    <div class="form-actions">
+                      <button class="btn primary" type="submit">Approve CLI</button>
+                      <a class="btn" href="/account">Cancel</a>
+                    </div>
+                  </form>
+                </div>
+              </div>`
+            : html`<div class="box">
+                <div class="box-body">
+                  <form method="get" action="/cli/verify">
+                    <div class="field">
+                      <label for="cli-code">Code from your terminal</label>
+                      <input
+                        id="cli-code"
+                        class="mono"
+                        type="text"
+                        name="code"
+                        placeholder="XXXX-XXXX"
+                        required
+                        maxlength="9"
+                        autocomplete="off"
+                        value="${code}"
+                      />
+                    </div>
+                    <button class="btn primary" type="submit">Continue</button>
+                  </form>
+                </div>
+              </div>`
+      }
+    </div>
+  </div>`
+  return layout({ title: "Approve CLI | gh-lookout", login, body, noindex: true })
+}
+
+export function errorPage(login: string | null, title: string, message: string) {
   const body = html`<div class="wrap">
     <div class="errors">
       <div class="box">
         <div class="box-body">
           <h1>${title}</h1>
           <p class="muted">${message}</p>
-          ${action}
+          <a class="btn" href="/">Home</a>
         </div>
       </div>
     </div>
   </div>`
-  return layout({ title: `${title} | gh-lookout relay`, login, body, noindex: true })
+  return layout({ title: `${title} | gh-lookout`, login, body, noindex: true })
 }

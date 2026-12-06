@@ -1,5 +1,3 @@
-namespace model
-
 structure Run where
   id : Nat
   attempt : Nat
@@ -33,34 +31,6 @@ def verdict (runs : List Run) (now waitStart lastEvent settle noCiAfter : Nat) :
 
 def passedConclusion (conclusion : String) : Bool :=
   conclusion == "success" || conclusion == "skipped" || conclusion == "neutral"
-
-def globMatch (pattern value : String) : Bool :=
-  if pattern == "*" then true
-  else if pattern.endsWith "/*" then pattern.toList.dropLast.isPrefixOf value.toList
-  else pattern == value
-
-structure Cond where
-  kind : String
-  repo : Option String
-  branch : Option String
-  workflow : Option String
-  conclusions : List String
-  deriving DecidableEq, Repr
-
-structure Event where
-  kind : String
-  repo : String
-  branch : String
-  workflow : String
-  conclusion : String
-  deriving DecidableEq, Repr
-
-def condMatches (c : Cond) (e : Event) : Bool :=
-  c.kind == e.kind
-    && c.repo.all (fun p => globMatch p e.repo)
-    && c.branch.all (fun b => b == e.branch)
-    && c.workflow.all (fun w => w == e.workflow)
-    && (c.conclusions.isEmpty || c.conclusions.contains e.conclusion)
 
 theorem max_exists : ∀ (l : List Run) (r : Run), r ∈ l →
     ∃ s ∈ l, s.id = r.id ∧ r.attempt ≤ s.attempt ∧ ∀ t ∈ l, t.id = r.id → t.attempt ≤ s.attempt
@@ -260,26 +230,3 @@ theorem passedConclusion_iff (conclusion : String) :
     passedConclusion conclusion = true ↔
       (conclusion = "success" ∨ conclusion = "skipped" ∨ conclusion = "neutral") := by
   simp [passedConclusion, or_assoc]
-
-theorem globMatch_star (value : String) : globMatch "*" value = true := by
-  simp [globMatch]
-
-theorem globMatch_exact (pattern value : String) (h1 : pattern ≠ "*")
-    (h2 : pattern.endsWith "/*" = false) : globMatch pattern value = true ↔ pattern = value := by
-  simp [globMatch, h2]
-  intro h
-  exact absurd h h1
-
-theorem condMatches_iff (c : Cond) (e : Event) :
-    condMatches c e = true ↔
-      (c.kind = e.kind
-        ∧ (∀ p, c.repo = some p → globMatch p e.repo = true)
-        ∧ (∀ b, c.branch = some b → b = e.branch)
-        ∧ (∀ w, c.workflow = some w → w = e.workflow)
-        ∧ (c.conclusions = [] ∨ e.conclusion ∈ c.conclusions)) := by
-  cases c with
-  | mk kind repo branch workflow conclusions =>
-    cases repo <;> cases branch <;> cases workflow <;>
-      simp [condMatches, Option.all, and_assoc, List.isEmpty_iff]
-
-end model

@@ -5,6 +5,9 @@ Allow: /
 Disallow: /account
 Disallow: /signin
 Disallow: /setup
+Disallow: /cli/verify
+Disallow: /api/
+Disallow: /ws/
 Disallow: /callback
 Disallow: /github
 Disallow: /sponsors`
@@ -40,7 +43,7 @@ export function sitemapXml(publicUrl: string): string {
 
 export function llmsTxt(publicUrl: string, free: number, delayMinutes: number): string {
   const runs = free === 1 ? "run" : "runs"
-  return `# gh-lookout relay
+  return `# gh-lookout
 
 > ${SITE_DESCRIPTION}
 
@@ -50,17 +53,17 @@ Use gh-lookout when your agents or scripts need to wait for GitHub Actions after
 
 ## How it works
 
-1. Install the gh-lookout GitHub App on the repositories you want to watch.
-2. Run \`gh lookout serve\` and expose the daemon over HTTPS.
-3. Sign in with GitHub, connect your daemon, and subscribe to an installation. The relay forwards signed webhooks for repositories you can read.
+1. Install the CLI and run \`gh lookout login\`.
+2. Install the GitHub App for private repositories and webhook updates. Lookout polls public repositories without the App.
+3. Run \`gh lookout wait OWNER/REPO SHA\` to wait for CI, or \`gh lookout status\` to see recent commits.
 
-The hosted relay is free for ${free} completed ${runs} per account each week. Additional completed runs are delivered ${delayMinutes} minutes late until the weekly reset. GitHub Sponsors get immediate delivery. You can also self-host gh-lookout to receive GitHub webhooks directly.
+Each account gets immediate results for the first ${free} completed ${runs} per week. Extra results have a ${delayMinutes}-minute delay. The allowance resets on Monday at 00:00 UTC. GitHub Sponsors get immediate results for every run.
 
 ## Pages
 
 - [Home](${publicUrl}/): Setup, how it works, and pricing.
 - [Sitemap](${publicUrl}/sitemap.xml): Public pages for crawlers.
-- [Source repository](${REPO_URL}): Source and self-hosting instructions.
+- [Source repository](${REPO_URL}): Source and CLI documentation.
 `
 }
 

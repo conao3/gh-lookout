@@ -23,7 +23,7 @@
       perSystem =
         { pkgs, system, ... }:
         let
-          leanfran = inputs.leanfran.packages.${system}.rust-compiler;
+          leanfran = inputs.leanfran.packages.${system}.typescript;
           nodejs = pkgs.nodejs_26;
           pnpm = pkgs.pnpm.override { nodejs-slim = pkgs.nodejs-slim_26; };
           vp = pkgs.writeShellApplication {
@@ -85,17 +85,14 @@
               vp
               leanfran
             ];
-            LEANFRAN_CLI = "${leanfran}/bin/leanfran";
           };
           packages.default = pkgs.rustPlatform.buildRustPackage {
             pname = "gh-lookout";
-            version = "0.1.0";
+            version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
-            buildInputs = [ pkgs.sqlite ];
             dontCargoUseSystemLibs = true;
             SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-            LEANFRAN_OFFLINE = "1";
             meta = {
               mainProgram = "gh-lookout";
               license = pkgs.lib.licenses.asl20;
