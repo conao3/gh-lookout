@@ -4,13 +4,13 @@
   "private": true,
   "type": "module",
   "devDependencies": {
-    "@cloudflare/workers-types": "5.20261129.1",
+    "@cloudflare/workers-types": "5.20261203.1",
     "vite-plus": "latest",
-    "wrangler": "4.169.0"
+    "wrangler": "4.171.0"
   },
   "packageManager": "pnpm@12.9.0",
   "dependencies": {
-    "leanfran": "0.6.0",
+    "leanfran": "0.15.0",
     "zod": "^4.6.7"
   }
 }
