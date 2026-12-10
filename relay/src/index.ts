@@ -339,10 +339,16 @@ async function githubWebhook(request: Request, env: Env) {
     if (parsed.success) {
       const { action, installation, repositories, repositories_added, repositories_removed } =
         parsed.data
+      const affected =
+        action === "removed"
+          ? repositories_removed
+          : action === "added"
+            ? repositories_added
+            : repositories
       await owner(env, installation.account.login).changeInstallation(
         installation.id,
         action,
-        repositories_added ?? repositories_removed ?? repositories ?? [],
+        affected ?? [],
       )
     }
   } else if (event === "github_app_authorization") {
