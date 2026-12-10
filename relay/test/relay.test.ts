@@ -512,6 +512,9 @@ function namespace<T>(create: (ctx: DurableObjectState) => T) {
       }
       return instance.object
     },
+    storage(name: string): Memory | undefined {
+      return objects.get(name)?.storage
+    },
     autoResponse,
   }
 }
@@ -669,4 +672,72 @@ it("routes signed webhooks, browser device approval, whoami and status through t
   expect((await request("/api/cli/whoami", { headers: auth })).status).toBe(200)
   await account.disconnect()
   expect((await request("/api/cli/whoami", { headers: auth })).status).toBe(401)
+})
+
+it("marks removed repositories uninstalled on installation_repositories webhooks", async () => {
+  const publicUrl = "https://lookout.test"
+  const webhookSecret = "webhook-secret"
+  const owners = namespace((ctx) => new Owner(ctx, env))
+  vi.stubGlobal(
+    "WebSocketRequestResponsePair",
+    class {
+      constructor(
+        public request: string,
+        public response: string,
+      ) {}
+    },
+  )
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+  const env = {
+    OWNERS: owners,
+    WEBHOOK_SECRET: webhookSecret,
+    PUBLIC_URL: publicUrl,
+  } as unknown as Env
+  const webhook = async (event: string, payload: unknown) => {
+    const body = JSON.stringify(payload)
+    return worker.fetch(
+      new Request(`${publicUrl}/github`, {
+        method: "POST",
+        body,
+        headers: {
+          "X-GitHub-Event": event,
+          "X-GitHub-Delivery": crypto.randomUUID(),
+          "X-Hub-Signature-256": await sign(webhookSecret, body),
+        },
+      }),
+      env,
+    )
+  }
+
+  expect(
+    (
+      await webhook("installation_repositories", {
+        action: "added",
+        installation: { id: 55, account: { id: 1, login: "Example" } },
+        repositories_added: [{ full_name: repo, private: true }],
+        repositories_removed: [],
+      })
+    ).status,
+  ).toBe(202)
+  expect(await owners.storage("example")?.get("repo:example/project")).toMatchObject({
+    installed: true,
+    installationId: 55,
+    isPrivate: true,
+  })
+
+  expect(
+    (
+      await webhook("installation_repositories", {
+        action: "removed",
+        installation: { id: 55, account: { id: 1, login: "Example" } },
+        repositories_added: [],
+        repositories_removed: [{ full_name: repo, private: true }],
+      })
+    ).status,
+  ).toBe(202)
+  expect(await owners.storage("example")?.get("repo:example/project")).toMatchObject({
+    installed: false,
+    installationId: 55,
+    isPrivate: true,
+  })
 })
