@@ -80,6 +80,7 @@
               pkgs.rust-analyzer
               pkgs.lean4
               pkgs.gnumake
+              pkgs.git
               nodejs
               pnpm
               vp
@@ -91,6 +92,7 @@
             version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
+            nativeCheckInputs = [ pkgs.git ];
             dontCargoUseSystemLibs = true;
             SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
             meta = {

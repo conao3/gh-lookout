@@ -17,8 +17,8 @@ Install the [gh-lookout GitHub App](https://github.com/apps/gh-lookout/installat
 ## Commands
 
 - `gh lookout login [--url URL] [--label NAME]` starts a device sign-in flow and prints a code to approve in your browser. Pass `--with-token` to read a CLI token from standard input. Create or revoke tokens on your [account page](https://lookout.conao3.com/account).
-- `gh lookout wait OWNER/REPO SHA [--timeout 1800] [--json]` waits until all workflow runs on the commit settle and exits with the commit's verdict. Accepts a full 40-character SHA or a prefix of at least 7 hexadecimal characters.
-- `gh lookout status [OWNER/REPO [SHA]] [--json]` shows recent commits across your watched owners, or the state of one repository or commit.
+- `gh lookout wait [OWNER/REPO SHA] [--timeout 1800] [--json]` waits until all workflow runs on the commit settle and exits with the commit's verdict. Accepts a full 40-character SHA or a prefix of at least 7 hexadecimal characters. With neither argument, it uses the current Git repository's GitHub `origin` and `HEAD`.
+- `gh lookout status [OWNER/REPO [SHA]] [--json]` shows recent commits across your watched owners, or the state of one repository or commit. Use `gh lookout status --head [--json]` to show the status of the current Git repository's GitHub `origin` and `HEAD`. This reads the relay's cached status; use `wait` to start watching a commit.
 
 | `wait` exit code | Result |
 | --- | --- |

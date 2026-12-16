@@ -301,7 +301,7 @@ fn wait_reconnects_with_the_same_since_and_remaining_timeout() {
     let (listener, url) = listen();
     let server = thread::spawn(move || {
         let mut queries = vec![];
-        for reconnect in [false, true] {
+        for attempt in 0..3 {
             let (stream, _) = listener.accept().unwrap();
             let mut socket = accept_hdr(stream, |request: &Request, response: Response| {
                 let url = Url::parse(&format!("http://localhost{}", request.uri())).unwrap();
@@ -313,7 +313,7 @@ fn wait_reconnects_with_the_same_since_and_remaining_timeout() {
                 Ok(response)
             })
             .unwrap();
-            if reconnect {
+            if attempt == 2 {
                 socket.send(ws_result("succeeded")).unwrap();
             } else {
                 socket
@@ -322,13 +322,17 @@ fn wait_reconnects_with_the_same_since_and_remaining_timeout() {
             }
             socket.close(None).unwrap();
         }
-        assert_eq!(queries[0]["since"], queries[1]["since"]);
         assert!(
-            queries[0]["timeout"].parse::<u64>().unwrap() > queries[1]["timeout"].parse().unwrap()
+            queries
+                .iter()
+                .all(|query| query["since"] == queries[0]["since"])
         );
+        let remaining = |attempt: usize| queries[attempt]["timeout"].parse::<u64>().unwrap();
+        assert!(remaining(0) > remaining(1));
+        assert!(remaining(1) >= remaining(2) + 2);
     });
     let output = authenticated(dir.path(), &url)
-        .args(["wait", REPO, SHA, "--timeout", "5"])
+        .args(["wait", REPO, SHA, "--timeout", "15"])
         .output()
         .unwrap();
     server.join().unwrap();
@@ -365,11 +369,114 @@ fn wait_rejects_auth_failures_and_times_out_on_transient_connection_errors() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()["outcome"],
-        "timeout"
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({ "repo": REPO, "sha": SHA, "outcome": "timeout", "updated_at": 0, "runs": [] })
     );
 
     let no_login = command(dir.path()).arg("status").output().unwrap();
     assert_eq!(no_login.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&no_login.stderr).contains("gh lookout login"));
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let result = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{args:?}: {result:?}");
+    String::from_utf8(result.stdout).unwrap().trim_end().into()
+}
+
+#[test]
+#[allow(clippy::result_large_err)] // Tungstenite fixes the callback error type.
+fn wait_and_status_head_infer_the_github_origin_and_detached_head() {
+    let dir = TempDir::new().unwrap();
+    git(dir.path(), &["init", "--object-format=sha1"]);
+    git(
+        dir.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "git@github.com:example/project.git",
+        ],
+    );
+    git(
+        dir.path(),
+        &[
+            "-c",
+            "user.name=Lookout",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "test",
+        ],
+    );
+    git(dir.path(), &["checkout", "--detach"]);
+    let sha = git(dir.path(), &["rev-parse", "HEAD"]);
+    let subdir = dir.path().join("subdir");
+    std::fs::create_dir(&subdir).unwrap();
+    let (listener, url) = listen();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut socket = accept_hdr(stream, |request: &Request, response: Response| {
+            let url = Url::parse(&format!("http://localhost{}", request.uri())).unwrap();
+            let query = url
+                .query_pairs()
+                .collect::<std::collections::HashMap<_, _>>();
+            assert_eq!(query["repo"], REPO);
+            assert_eq!(query["sha"], sha);
+            Ok(response)
+        })
+        .unwrap();
+        socket.send(ws_result("succeeded")).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let (line, _, _) = read_request(&mut stream);
+        assert!(line.starts_with(&format!(
+            "GET /api/status?repo=example%2Fproject&sha={sha} "
+        )));
+        reply(&mut stream, "200 OK", json!({ "commits": [] }));
+        let (mut stream, _) = listener.accept().unwrap();
+        assert!(read_request(&mut stream).0.starts_with("GET /api/status "));
+        reply(&mut stream, "200 OK", json!({ "commits": [] }));
+    });
+    for args in [
+        &["wait", "--timeout", "3"][..],
+        &["status", "--head"],
+        &["status"],
+    ] {
+        let output = authenticated(dir.path(), &url)
+            .current_dir(&subdir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    }
+    server.join().unwrap();
+}
+
+#[test]
+fn wait_requires_an_explicit_pair_or_a_github_checkout() {
+    let dir = TempDir::new().unwrap();
+    let output = command(dir.path()).args(["wait", REPO]).output().unwrap();
+    assert_eq!(output.status.code(), Some(4));
+    let output = command(dir.path())
+        .current_dir(dir.path())
+        .arg("wait")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("pass OWNER/REPO SHA"));
+    let output = command(dir.path())
+        .args(["status", "--head", REPO])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(4));
 }

@@ -1,5 +1,7 @@
 mod config;
+mod git;
 
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,7 +13,7 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::time::{Instant, interval_at, sleep, timeout_at};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, timeout, timeout_at};
 use tokio_tungstenite::{connect_async, tungstenite};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::http::{HeaderValue, header::AUTHORIZATION};
@@ -37,10 +39,12 @@ enum Command {
         #[arg(long)]
         label: Option<String>,
     },
-    /// Wait until the CI of a commit finishes.
+    /// Wait until the CI of a commit finishes (defaults to Git origin and HEAD).
     Wait {
-        repo: String,
-        sha: String,
+        #[arg(value_name = "OWNER/REPO", requires = "sha")]
+        repo: Option<String>,
+        #[arg(requires = "repo")]
+        sha: Option<String>,
         #[arg(long, default_value_t = 1800, value_parser = clap::value_parser!(u64).range(1..=7200))]
         timeout: u64,
         #[arg(long)]
@@ -48,8 +52,12 @@ enum Command {
     },
     /// Show the CI of recent commits, or of one commit.
     Status {
+        #[arg(value_name = "OWNER/REPO")]
         repo: Option<String>,
         sha: Option<String>,
+        /// Show the CI of HEAD in the current repository's GitHub origin.
+        #[arg(long, conflicts_with_all = ["repo", "sha"])]
+        head: bool,
         #[arg(long)]
         json: bool,
     },
@@ -113,6 +121,10 @@ async fn run(command: Command) -> Result<u8> {
             timeout,
             json,
         } => {
+            let (repo, sha) = match repo.zip(sha) {
+                Some(target) => target,
+                None => git::head()?,
+            };
             let commit = wait(config.url(None)?, config.token()?, &repo, &sha, timeout).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&commit)?);
@@ -128,7 +140,18 @@ async fn run(command: Command) -> Result<u8> {
                 _ => bail!("unexpected wait outcome"),
             }
         }
-        Command::Status { repo, sha, json } => {
+        Command::Status {
+            repo,
+            sha,
+            head,
+            json,
+        } => {
+            let (repo, sha) = if head {
+                let (repo, sha) = git::head()?;
+                (Some(repo), Some(sha))
+            } else {
+                (repo, sha)
+            };
             let query: Vec<_> = [("repo", repo), ("sha", sha)]
                 .into_iter()
                 .filter_map(|(key, value)| value.map(|value| (key, value)))
@@ -257,9 +280,13 @@ async fn wait(url: Url, token: String, repo: &str, sha: &str, seconds: u64) -> R
         .to_string();
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let result = timeout_at(deadline, async {
-        let mut backoff = 1;
+        let cadence = Duration::from_secs(30);
+        let mut backoff = Duration::from_secs(1);
+        let jitter = RandomState::new();
+        let mut retry = 0_u64;
         loop {
-            let remaining = (deadline.saturating_duration_since(Instant::now()).as_millis().div_ceil(1000)).max(1);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = (remaining.as_nanos().div_ceil(1_000_000_000)).max(1);
             url.query_pairs_mut().clear()
                 .append_pair("repo", repo)
                 .append_pair("sha", sha)
@@ -267,20 +294,26 @@ async fn wait(url: Url, token: String, repo: &str, sha: &str, seconds: u64) -> R
                 .append_pair("timeout", &remaining.to_string());
             let mut request = url.as_str().into_client_request()?;
             request.headers_mut().insert(AUTHORIZATION, authorization.clone());
-            match connect_async(request).await {
-                Ok((mut socket, _)) => {
-                    backoff = 1;
-                    let cadence = Duration::from_secs(30);
-                    let mut ping = interval_at(Instant::now() + cadence, cadence);
+            match timeout(Duration::from_secs(10), connect_async(request)).await {
+                Ok(Ok((mut socket, _))) => {
+                    let connected_at = Instant::now();
+                    let mut awaiting_pong = false;
+                    let mut ping = interval_at(connected_at + cadence, cadence);
+                    ping.set_missed_tick_behavior(MissedTickBehavior::Skip);
                     loop {
                         tokio::select! {
                             _ = ping.tick() => {
-                                if socket.send(Message::Text("ping".into())).await.is_err() {
+                                if awaiting_pong || socket.send(Message::Text("ping".into())).await.is_err() {
                                     break;
                                 }
+                                awaiting_pong = true;
                             }
                             message = socket.next() => match message {
-                                Some(Ok(Message::Text(text))) if text != "pong" => {
+                                Some(Ok(Message::Text(text))) if text == "pong" => {
+                                    awaiting_pong = false;
+                                    backoff = Duration::from_secs(1);
+                                }
+                                Some(Ok(Message::Text(text))) => {
                                     match serde_json::from_str(&text).context("invalid Lookout WebSocket message")? {
                                         WaitMessage::Waiting => {}
                                         WaitMessage::Result { commit } => return Ok(commit),
@@ -293,21 +326,23 @@ async fn wait(url: Url, token: String, repo: &str, sha: &str, seconds: u64) -> R
                         }
                     }
                 }
-                Err(WsError::Http(response)) if !response.status().is_server_error()
-                    && response.status().as_u16() != 429 => {
+                Ok(Err(WsError::Http(response))) if !response.status().is_server_error()
+                    && !matches!(response.status().as_u16(), 408 | 429) => {
                     let body = response.body().as_deref().map(String::from_utf8_lossy).unwrap_or_default();
                     bail!("Lookout returned HTTP {}: {}", response.status(), body.trim());
                 }
-                Err(WsError::Http(_) | WsError::Io(_) | WsError::ConnectionClosed |
-                    WsError::Protocol(tungstenite::error::ProtocolError::HandshakeIncomplete)) => {}
-                Err(err) => return Err(err).context("connecting to Lookout WebSocket"),
+                Err(_) | Ok(Err(WsError::Http(_) | WsError::Io(_) | WsError::ConnectionClosed |
+                    WsError::Protocol(tungstenite::error::ProtocolError::HandshakeIncomplete))) => {}
+                Ok(Err(err)) => return Err(err).context("connecting to Lookout WebSocket"),
             }
-            sleep(Duration::from_secs(backoff)).await;
-            backoff = if backoff == 1 { 2 } else { 5 };
+            let extra_ms = jitter.hash_one(retry) % 251;
+            sleep(backoff + Duration::from_millis(extra_ms)).await;
+            backoff = (backoff * 2).min(Duration::from_secs(5));
+            retry += 1;
         }
     }).await;
     result.unwrap_or_else(|_| {
-        Ok(json!({ "repo": repo, "sha": sha, "outcome": "timeout", "runs": [] }))
+        Ok(json!({ "repo": repo, "sha": sha, "outcome": "timeout", "updated_at": 0, "runs": [] }))
     })
 }
 
