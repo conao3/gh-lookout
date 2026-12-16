@@ -245,6 +245,21 @@ describe("webhook waits", () => {
     expect((await store.list({ prefix: "seen:" })).size).toBe(0)
   })
 
+  it("isolates alarm evaluation failures so other due waits can finish", async () => {
+    const hasToken = vi.fn(async () => true)
+    const { core, sockets, advance } = fixture({ hasToken })
+    const query = { ...options, timeout: 1 }
+    await core.wait(identity, query, start)
+    await core.wait(identity, query, start)
+    hasToken.mockRejectedValueOnce(new Error("RPC unavailable"))
+
+    advance(1000)
+    await core.alarm()
+    expect(sockets[0]?.code).toBe(1011)
+    expect(sockets[1]?.messages[1]).toMatchObject({ commit: { outcome: "timeout" } })
+    expect(sockets[1]?.code).toBe(1000)
+  })
+
   it("filters and sorts status results and supports repository and SHA prefix queries", async () => {
     const { core, advance } = fixture({ canAccessRepo: async () => false })
     await core.workflow("public", run(), 55, false)
@@ -308,6 +323,53 @@ describe("public OSS waits", () => {
     advance(60_000)
     await wake().alarm()
     expect(runs).toHaveBeenCalledTimes(4)
+  })
+
+  it("skips unrelated poll waits and refreshes the clock after slow polling", async () => {
+    const hasToken = vi.fn(async () => true)
+    const { core, sockets, advance } = fixture({ installation: async () => null, hasToken })
+    const runs = vi
+      .fn<() => Response>()
+      .mockImplementationOnce(() => runResponse("in_progress", null))
+      .mockImplementationOnce(() => {
+        advance(6000)
+        return new Response(null, { status: 304 })
+      })
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: URL) =>
+        url.pathname.endsWith("/actions/runs") ? runs() : Response.json({ private: false }),
+      ),
+    )
+    await core.wait(identity, { ...options, timeout: 20 }, start)
+    advance(5000)
+    await core.alarm()
+    expect(hasToken).toHaveBeenCalledTimes(1)
+    expect(runs).toHaveBeenCalledTimes(1)
+
+    advance(10_000)
+    await core.alarm()
+    expect(runs).toHaveBeenCalledTimes(2)
+    expect(sockets[0]?.messages[1]).toMatchObject({ commit: { outcome: "timeout" } })
+  })
+
+  it("closes a revoked poll waiter and removes its due poll instead of spinning the alarm", async () => {
+    const hasToken = vi.fn(async () => true)
+    const { core, sockets, store, advance } = fixture({ installation: async () => null, hasToken })
+    const runs = vi.fn(() => runResponse("in_progress", null))
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: URL) =>
+        url.pathname.endsWith("/actions/runs") ? runs() : Response.json({ private: false }),
+      ),
+    )
+    await core.wait(identity, options, start)
+    hasToken.mockResolvedValue(false)
+    advance(15_000)
+    await core.alarm()
+    expect(runs).toHaveBeenCalledTimes(1)
+    expect(sockets[0]?.messages[1]).toEqual({ type: "error", message: "CLI token was revoked" })
+    expect((await store.list({ prefix: "poll:" })).size).toBe(0)
   })
 
   it("fresh-polls approval results, checks active workflows once, and rejects private and missing repos", async () => {

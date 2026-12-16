@@ -546,19 +546,32 @@ export class OwnerCore {
 
   alarm() {
     return this.serial(async () => {
-      const now = this.clock()
+      const duePolls = new Set<string>()
       try {
         for (const [key, poll] of await this.store.list<Poll>({ prefix: "poll:" })) {
+          const now = this.clock()
           if (poll.nextAt > now) continue
           const [, repo, sha] = key.split(":")
           if (!repo || !sha) continue
           const waiting = this.waiters(tag(repo, sha)).filter(([, waiter]) => waiter.deadline > now)
           await this.alarmPoll(key, poll, waiting, now)
+          duePolls.add(key)
         }
         for (const [socket, waiter] of this.waiters()) {
-          if (waiter.mode === "poll" || waiter.nextAt <= now) await this.wake(socket, waiter, now)
+          const now = this.clock()
+          if (
+            waiter.nextAt <= now ||
+            (waiter.mode === "poll" && duePolls.has(pollKey(waiter.repo, waiter.sha)))
+          ) {
+            try {
+              await this.wake(socket, waiter, now)
+            } catch {
+              // Close this connection so a transient RPC failure doesn't block unrelated waiters.
+              this.close(socket, 1011, "Wait evaluation failed")
+            }
+          }
         }
-        await this.prune(now)
+        await this.prune(this.clock())
       } finally {
         await this.rearm(this.clock())
       }
@@ -596,7 +609,7 @@ export class OwnerCore {
         const retryAt = error instanceof GitHubError ? (error.retryAfterAt ?? 0) : 0
         await this.store.put(key, {
           interval,
-          nextAt: Math.max(now + interval, retryAt),
+          nextAt: Math.max(this.clock() + interval, retryAt),
         } satisfies Poll)
         return
       }
