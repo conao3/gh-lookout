@@ -7,6 +7,11 @@
       url = "github:numtide/treefmt-nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    leankeel = {
+      url = "github:conao3/rust-leankeel/a5815bf6a1432902444e14514e26b9421ea0a1f0";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.leanfran.follows = "leanfran";
+    };
     leanfran = {
       url = "github:conao3/lean-leanfran/1bb464c6d419da8037698053f52dd23476a042d9";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -85,6 +90,7 @@
               pnpm
               vp
               leanfran
+              inputs.leankeel.packages.${system}.default
             ];
           };
           packages.default = pkgs.rustPlatform.buildRustPackage {

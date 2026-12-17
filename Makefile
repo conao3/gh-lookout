@@ -3,6 +3,7 @@ check:
 	nix fmt -- --ci
 	cargo clippy --all-targets -- -D warnings
 	lake -d lean build --wfail
+	leankeel --output text source check-source --config lean/leankeel.toml --paths lean
 	@dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
 		leanfran-typescript project generate --lake-dir lean --output-dir "$$dir" --modules Lookout.Model && \
 		diff -u relay/src/_lean/Lookout/Model.ts "$$dir/Lookout/Model.ts"
