@@ -1,3 +1,5 @@
+import avatar from "./assets/icon.jpg"
+export { avatar }
 export const STYLE = `:root {
   color-scheme: light dark;
   --fg: #1f2328; --fg-muted: #59636e; --bg: #ffffff; --bg-muted: #f6f8fa; --bg-inset: #0d1117;
@@ -164,9 +166,16 @@ form.inline { display: inline; margin: 0; }
 .faq { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 32px 48px; margin-top: 24px; }
 .faq h3 { margin: 0 0 4px; font-size: 1.0625rem; }
 .faq p { margin: 0; color: var(--fg-muted); }
-.footer { margin-top: auto; border-top: 1px solid var(--border); }
-.footer .wrap { padding-top: 24px; padding-bottom: 24px; display: flex; gap: 24px; flex-wrap: wrap; font-size: 0.875rem; color: var(--fg-muted); }
-.footer a { color: var(--fg-muted); }
+.byline { color: var(--fg-muted); font-size: 0.875rem; margin-left: -14px; white-space: nowrap; }
+.footer { background: var(--bg-muted); margin-top: auto; border-top: 1px solid var(--border); }
+.footer .wrap { align-items: center; justify-content: space-between; padding-top: 24px; padding-bottom: 24px; display: flex; gap: 24px; flex-wrap: wrap; font-size: 0.875rem; color: var(--fg-muted); }
+.footer-profile { display: flex; align-items: center; gap: 14px; }
+.footer-profile img { border-radius: 50%; }
+.footer-profile strong { display: block; color: var(--fg); font-size: 1rem; }
+.footer-links { display: flex; flex-wrap: wrap; column-gap: 18px; row-gap: 6px; }
+.footer-links + .footer-links { margin-top: 8px; }
+.footer-links a { color: var(--fg); }
+@media (max-width: 1100px) { .byline { display: none; } }
 main { padding-bottom: 64px; }
 
 .ph { padding: 40px 0 24px; border-bottom: 1px solid var(--border); margin: 0 0 32px; }
@@ -284,3 +293,14 @@ export const SCRIPT = `document.addEventListener("click", async (event) => {
   }
 })
 `
+
+// FNV-1a fingerprints are cache keys, not integrity checks.
+function fingerprint(data: Uint8Array) {
+  let hash = 0x811c9dc5
+  for (const byte of data) hash = Math.imul(hash ^ byte, 0x01000193)
+  return (hash >>> 0).toString(16).padStart(8, "0")
+}
+
+export const avatarPath = `/assets/icon-${fingerprint(new Uint8Array(avatar))}.jpg`
+export const stylePath = `/assets/style-${fingerprint(new TextEncoder().encode(STYLE))}.css`
+export const scriptPath = `/assets/app-${fingerprint(new TextEncoder().encode(SCRIPT))}.js`

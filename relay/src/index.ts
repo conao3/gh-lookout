@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers"
 import * as z from "zod"
-import { SCRIPT, STYLE } from "./assets.ts"
+import favicon from "./assets/favicon.ico"
+import { SCRIPT, STYLE, avatar, avatarPath, scriptPath, stylePath } from "./assets.ts"
 import appleTouchIcon from "./assets/apple-touch-icon.png"
 import ogIndex from "./assets/og-index.png"
 import { SponsorsCore, type Store, type TransactionalStore } from "./core.ts"
@@ -50,6 +51,8 @@ import { homePage } from "./views/home.ts"
 const STATE_COOKIE = "lookout_oauth_state"
 const TEXT = "text/plain; charset=utf-8"
 const DOCUMENT_CACHE = "public, max-age=3600"
+const IMMUTABLE = "public, max-age=31536000, immutable"
+const ICON_CACHE = "public, max-age=86400, stale-while-revalidate=604800"
 const IMAGE_CACHE = `${DOCUMENT_CACHE}, stale-while-revalidate=604800`
 const Label = z.string().trim().min(1).max(80)
 const DeviceCode = z.string().regex(/^[a-f\d]{64}$/)
@@ -584,6 +587,11 @@ async function route(request: Request, env: Env): Promise<Response> {
   const publicUrl = env.PUBLIC_URL.replace(/\/+$/, "")
   const free = Number(env.FREE_COMPLETED_PER_WEEK)
   const delayMinutes = Math.round(Number(env.DELAY_SECONDS) / 60)
+  if (path === stylePath) return asset(STYLE, "text/css; charset=utf-8", IMMUTABLE)
+  if (path === scriptPath) return asset(SCRIPT, "text/javascript; charset=utf-8", IMMUTABLE)
+  if (path === avatarPath) return asset(avatar, "image/jpeg", IMMUTABLE)
+  if (path === "/icon.jpg") return asset(avatar, "image/jpeg", ICON_CACHE)
+  if (path === "/favicon.ico") return asset(favicon, "image/x-icon", ICON_CACHE)
   if (path === "/style.css") return asset(STYLE, "text/css; charset=utf-8")
   if (path === "/app.js") return asset(SCRIPT, "text/javascript; charset=utf-8")
   if (path === "/robots.txt") return asset(robotsTxt(publicUrl), TEXT, DOCUMENT_CACHE)
@@ -591,8 +599,8 @@ async function route(request: Request, env: Env): Promise<Response> {
     return asset(sitemapXml(publicUrl), "application/xml; charset=utf-8", DOCUMENT_CACHE)
   if (path === "/llms.txt")
     return asset(llmsTxt(publicUrl, free, delayMinutes), TEXT, DOCUMENT_CACHE)
-  if (path === "/favicon.svg") return asset(FAVICON, "image/svg+xml; charset=utf-8", IMAGE_CACHE)
-  if (path === "/apple-touch-icon.png") return asset(appleTouchIcon, "image/png", IMAGE_CACHE)
+  if (path === "/favicon.svg") return asset(FAVICON, "image/svg+xml; charset=utf-8", ICON_CACHE)
+  if (path === "/apple-touch-icon.png") return asset(appleTouchIcon, "image/png", ICON_CACHE)
   if (path === "/og/index.png") return asset(ogIndex, "image/png", IMAGE_CACHE)
   if (path === "/signin") return signIn(env, returnPath(url.searchParams.get("return")))
   if (path === "/setup") return redirect("/account")
@@ -602,9 +610,7 @@ async function route(request: Request, env: Env): Promise<Response> {
     return htmlResponse(
       homePage({ free, delayMinutes, login: session?.login ?? null, publicUrl }),
       200,
-      {
-        Link: `<${publicUrl}/sitemap.xml>; rel="sitemap"; type="application/xml", <${publicUrl}/llms.txt>; rel="describedby"; type="text/plain"`,
-      },
+      NO_STORE,
     )
   if (path === "/cli/verify") return verifyCli(request, env, url, session)
   if (path === "/account") {
@@ -616,15 +622,23 @@ async function route(request: Request, env: Env): Promise<Response> {
   return htmlResponse(
     errorPage(session?.login ?? null, "Page not found", "There is nothing at this address."),
     404,
+    NO_STORE,
   )
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    try {
-      return await route(request, env)
-    } catch (error) {
-      return errorResponse(error)
-    }
+    const response = await route(request, env).catch(errorResponse)
+    // Responses forwarded from the wait Durable Object can have immutable headers.
+    if (new URL(request.url).pathname === "/ws/wait") return response
+    const publicUrl = env.PUBLIC_URL.replace(/\/+$/, "")
+    response.headers.set("X-Content-Type-Options", "nosniff")
+    response.headers.set("X-Frame-Options", "DENY")
+    response.headers.set("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.set(
+      "Link",
+      `<${publicUrl}/sitemap.xml>; rel="sitemap"; type="application/xml", <${publicUrl}/llms.txt>; rel="describedby"; type="text/plain"`,
+    )
+    return response
   },
 } satisfies ExportedHandler<Env>

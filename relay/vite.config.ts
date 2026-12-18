@@ -4,10 +4,10 @@ import { defineConfig } from "vite-plus"
 export default defineConfig({
   plugins: [
     {
-      name: "worker-png",
+      name: "worker-images",
       enforce: "pre",
       async load(id) {
-        if (!id.endsWith(".png")) return null
+        if (!/\.(png|jpg|ico)$/.test(id)) return null
         const bytes = await readFile(id)
         return `export default Uint8Array.fromBase64(${JSON.stringify(bytes.toString("base64"))}).buffer`
       },

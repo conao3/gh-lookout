@@ -59,10 +59,16 @@ Use gh-lookout when your agents or scripts need to wait for GitHub Actions after
 
 Each account gets immediate results for the first ${free} completed ${runs} per week. Extra results have a ${delayMinutes}-minute delay. The allowance resets on Monday at 00:00 UTC. GitHub Sponsors get immediate results for every run.
 
+## CLI and API
+
+Use the CLI for authenticated requests. It connects to \`${publicUrl.replace("https:", "wss:")}/ws/wait\` over WebSocket and reads commit status from \`GET /api/status\`. Keep the CLI token private.
+
 ## Pages
 
 - [Home](${publicUrl}/): Setup, how it works, and pricing.
 - [Sitemap](${publicUrl}/sitemap.xml): Public pages for crawlers.
+- [How gh-lookout works](https://s.conao3.com/blog/2026/abbc02) ([Japanese](https://s.conao3.com/blog/2026/bc0993))
+- [More tools by conao3](https://s.conao3.com/sites/)
 - [Source repository](${REPO_URL}): Source and CLI documentation.
 `
 }
@@ -82,6 +88,16 @@ export function homeJsonLd(publicUrl: string): Record<string, unknown> {
         author,
       },
       {
+        "@type": "WebApplication",
+        name: SITE_NAME,
+        url,
+        description: SITE_DESCRIPTION,
+        applicationCategory: "DeveloperApplication",
+        operatingSystem: "Any",
+        browserRequirements: "HTTPS",
+        author,
+      },
+      {
         "@type": "SoftwareApplication",
         name: "gh-lookout",
         url,
@@ -94,10 +110,9 @@ export function homeJsonLd(publicUrl: string): Record<string, unknown> {
       {
         "@type": "Person",
         "@id": author["@id"],
-        name: "Naoya Yamashita",
-        alternateName: "conao3",
+        name: "conao3",
         url: "https://s.conao3.com/en/portfolio/",
-        image: "https://s.conao3.com/assets/icon.jpg",
+        image: `${publicUrl}/icon.jpg`,
         jobTitle: "Software Engineer",
         sameAs: [
           "https://github.com/conao3",

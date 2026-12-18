@@ -255,7 +255,7 @@ conao3/gh-lookout f5c4255 <span class="g">success</span>
     </section>
   </div>`
   return layout({
-    title: `${SITE_NAME} | Wait for GitHub Actions`,
+    title: `Wait for GitHub Actions from your terminal | ${SITE_NAME}`,
     login,
     body,
     publicUrl,

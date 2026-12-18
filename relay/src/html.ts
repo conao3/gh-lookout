@@ -1,3 +1,5 @@
+import { avatarPath, scriptPath, stylePath } from "./assets.ts"
+
 export function escapeHtml(text: string): string {
   return text
     .replaceAll("&", "&amp;")
@@ -42,7 +44,7 @@ export function html(strings: TemplateStringsArray, ...values: Part[]): Html {
 
 export const SITE_NAME = "gh-lookout"
 export const SITE_DESCRIPTION =
-  "Wait for GitHub Actions from your terminal without polling the GitHub API."
+  "Wait for GitHub Actions in your terminal with gh-lookout. Get CI results via webhooks or shared polling, even when several agents watch the same commit."
 export const REPO_URL = "https://github.com/conao3/gh-lookout"
 export const APP_URL = "https://github.com/apps/gh-lookout"
 export const INSTALL_URL = `${APP_URL}/installations/new`
@@ -152,19 +154,23 @@ export function layout({
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <title>${title}</title>
         <meta name="description" content="${description}" />
-        <meta name="author" content="conao3 (Naoya Yamashita)" />
+        <meta name="author" content="conao3" />
         <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
         <meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)" />
+        <link rel="icon" href="/favicon.ico" sizes="16x16 32x32" />
         <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
         <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
         ${indexing}
-        <link rel="stylesheet" href="/style.css" />
-        <script src="/app.js" defer></script>
+        <link rel="stylesheet" href="${stylePath}" />
+        <script src="${scriptPath}" defer></script>
       </head>
       <body>
         <header class="nav">
           <div class="wrap">
-            <a class="brand" href="/">${icon("logo")}gh-lookout</a>
+            <a class="brand" href="/" ${canonicalUrl && html`aria-current="page"`}
+              >${icon("logo")}gh-lookout</a
+            >
+            <a class="byline" href="https://s.conao3.com/en/portfolio/">by conao3</a>
             <nav class="nav-links" aria-label="Main">${navLinks()}</nav>
             <span class="spacer"></span>
             <div class="nav-user">${user}</div>
@@ -187,10 +193,29 @@ export function layout({
         <main>${body}</main>
         <footer class="footer">
           <div class="wrap">
-            <span>gh-lookout is open source under Apache-2.0.</span>
-            <a href="${REPO_URL}">Source</a>
-            <a href="${REPO_URL}/issues">Issues</a>
-            <a href="https://github.com/sponsors/conao3">Sponsor</a>
+            <div class="footer-profile">
+              <img src="${avatarPath}" alt="" width="52" height="52" loading="lazy" />
+              <div>
+                <strong>conao3</strong>I build open source tools and write about how they work.
+              </div>
+            </div>
+            <div>
+              <nav class="footer-links" aria-label="About conao3">
+                <a href="https://s.conao3.com/">Blog</a>
+                <a href="https://s.conao3.com/en/portfolio/">Portfolio</a>
+                <a href="https://s.conao3.com/sites/">Tools</a>
+                <a href="https://s.conao3.com/en/contributions/">OSS contributions</a>
+                <a href="https://github.com/conao3">GitHub</a>
+                <a href="https://x.com/conao_3">X</a>
+              </nav>
+              <nav class="footer-links" aria-label="About gh-lookout">
+                <a href="https://s.conao3.com/blog/2026/abbc02">How gh-lookout works</a>
+                <a href="https://s.conao3.com/blog/2026/bc0993" lang="ja">日本語解説</a>
+                <a href="${REPO_URL}">Source (Apache-2.0)</a>
+                <a href="${REPO_URL}/issues">Issues</a>
+                <a href="https://github.com/sponsors/conao3">Sponsor</a>
+              </nav>
+            </div>
           </div>
         </footer>
       </body>
@@ -201,8 +226,6 @@ export function layout({
 const SECURITY_HEADERS = {
   "Content-Security-Policy":
     "default-src 'self'; img-src 'self' data:; form-action 'self' https://github.com; frame-ancestors 'none'; base-uri 'none'",
-  "X-Content-Type-Options": "nosniff",
-  "Referrer-Policy": "strict-origin-when-cross-origin",
 }
 
 export function htmlResponse(
@@ -232,7 +255,6 @@ export function asset(
     headers: {
       "Content-Type": contentType,
       "Cache-Control": cacheControl,
-      "X-Content-Type-Options": "nosniff",
     },
   })
 }
