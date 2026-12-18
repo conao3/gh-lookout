@@ -223,10 +223,12 @@ export function layout({
   return new HtmlPage(page.value, noindex)
 }
 
-const SECURITY_HEADERS = {
-  "Content-Security-Policy":
-    "default-src 'self'; img-src 'self' data:; form-action 'self' https://github.com; frame-ancestors 'none'; base-uri 'none'",
-}
+const CONTENT_POLICY =
+  "default-src 'self'; img-src 'self' data:; form-action 'self' https://github.com; frame-ancestors 'none'; base-uri 'none'"
+
+// Only the public landing page uses Cloudflare's automatically injected analytics beacon.
+const PUBLIC_POLICY =
+  CONTENT_POLICY + "; script-src 'self' https://static.cloudflareinsights.com/beacon.min.js/"
 
 export function htmlResponse(
   page: HtmlPage,
@@ -237,9 +239,9 @@ export function htmlResponse(
     status,
     headers: {
       "Content-Type": "text/html; charset=utf-8",
-      ...SECURITY_HEADERS,
       ...headers,
-      ...(page.noindex ? NOINDEX_HEADERS : {}),
+      "Content-Security-Policy": page.noindex ? CONTENT_POLICY : PUBLIC_POLICY,
+      ...(page.noindex ? { ...NOINDEX_HEADERS, "Cache-Control": "no-store, no-transform" } : {}),
     },
   })
 }

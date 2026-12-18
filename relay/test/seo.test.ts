@@ -17,6 +17,16 @@ async function read(path: string, status = 200) {
   expect(response.headers.get("Referrer-Policy")).toBe("strict-origin-when-cross-origin")
   expect(response.headers.get("Link")).toContain(`<${origin}/sitemap.xml>`)
   expect(response.headers.get("Link")).toContain(`<${origin}/llms.txt>`)
+  if (response.headers.get("Content-Type")?.startsWith("text/html")) {
+    const policy = response.headers.get("Content-Security-Policy")
+    expect(policy).toContain("default-src 'self'")
+    if (path === "/")
+      expect(policy).toContain("https://static.cloudflareinsights.com/beacon.min.js/")
+    else {
+      expect(policy).not.toContain("cloudflareinsights")
+      expect(response.headers.get("Cache-Control")).toContain("no-transform")
+    }
+  }
   const body = await response.text()
   expect(body).not.toMatch(/[\u00b7\u30fb\u2014]/u)
   return body
