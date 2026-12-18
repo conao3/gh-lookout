@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-const DEFAULT_URL: &str = "https://lookout.conao3.com";
+const DEFAULT_URL: &str = "https://gh-lookout.conao3.com";
 
 #[derive(Default, Deserialize, Serialize)]
 pub struct Config {

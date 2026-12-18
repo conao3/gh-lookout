@@ -18,7 +18,7 @@
 - `relay/src/user.ts`: `User` Durable Object (GitHub OAuth tokens + refresh, 24-hour private repo read-access cache, weekly quota, and up to 20 hashed named CLI tokens).
 - `relay/src/core.ts`: `Sponsors` Durable Object core and storage interfaces.
 - `relay/src/views/`: HTML views (`home.ts`, `account.ts`) and SEO routes (`seo.ts`).
-- `src/main.rs` and `src/config.rs`: thin Rust CLI (`login`, `wait`, `status`) connecting to `lookout.conao3.com` over HTTPS and WebSocket.
+- `src/main.rs` and `src/config.rs`: thin Rust CLI (`login`, `wait`, `status`) connecting to `gh-lookout.conao3.com` over HTTPS and WebSocket.
 - `tests/cli.rs`: CLI integration tests against a local mock HTTP/WebSocket server.
 
 ## Lean and TypeScript

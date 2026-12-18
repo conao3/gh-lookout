@@ -27,7 +27,7 @@ export function homePage({ free, delayMinutes, login, publicUrl }: HomeSettings)
           <code>gh</code> command fails until the hour resets.
         </p>
         <p class="answer">
-          gh-lookout lets GitHub tell <code class="nowrap">lookout.conao3.com</code> once via
+          gh-lookout lets GitHub tell <code class="nowrap">gh-lookout.conao3.com</code> once via
           webhooks, and wakes every <code class="nowrap">gh lookout wait</code> over WebSocket the
           moment CI finishes, with zero API requests on your machine and no local daemon to run.
         </p>
@@ -75,10 +75,10 @@ export function homePage({ free, delayMinutes, login, publicUrl }: HomeSettings)
       <div class="eyebrow">The fix</div>
       <h2>How it works</h2>
       <p>
-        GitHub sends each <code>workflow_run</code> webhook to <code>lookout.conao3.com</code> once.
-        For public repositories without the App installed, Lookout shares one conditional
-        <code>ETag</code> poll per commit. Your CLI connects directly over WebSocket and exits with
-        the commit's verdict.
+        GitHub sends each <code>workflow_run</code> webhook to
+        <code>gh-lookout.conao3.com</code> once. For public repositories without the App installed,
+        Lookout shares one conditional <code>ETag</code> poll per commit. Your CLI connects directly
+        over WebSocket and exits with the commit's verdict.
       </p>
       <div class="flow">
         <div class="node">
@@ -92,7 +92,7 @@ export function homePage({ free, delayMinutes, login, publicUrl }: HomeSettings)
         <div class="arrow">${arrowSvg}webhook / ETag</div>
         <div class="node hl">
           <div class="node-icon relay">${icon("cloud")}</div>
-          <h3>lookout.conao3.com</h3>
+          <h3>gh-lookout.conao3.com</h3>
           <p>
             Stores run state per owner, evaluates the commit verdict with a Lean 4 verified model,
             and checks private repo access

@@ -2,7 +2,7 @@
 
 Wait for a commit's GitHub Actions result from your terminal without running a local daemon or polling GitHub from your machine.
 
-`lookout.conao3.com` receives `workflow_run` webhooks for repositories with the `gh-lookout` GitHub App installed, shares conditional `ETag` (`304 Not Modified`) polling for external public repositories without the App, and wakes every `gh lookout wait` over WebSocket.
+`gh-lookout.conao3.com` receives `workflow_run` webhooks for repositories with the `gh-lookout` GitHub App installed, shares conditional `ETag` (`304 Not Modified`) polling for external public repositories without the App, and wakes every `gh lookout wait` over WebSocket.
 
 ## Get started
 
@@ -16,7 +16,7 @@ Install the [gh-lookout GitHub App](https://github.com/apps/gh-lookout/installat
 
 ## Commands
 
-- `gh lookout login [--url URL] [--label NAME]` starts a device sign-in flow and prints a code to approve in your browser. Pass `--with-token` to read a CLI token from standard input. Create or revoke tokens on your [account page](https://lookout.conao3.com/account).
+- `gh lookout login [--url URL] [--label NAME]` starts a device sign-in flow and prints a code to approve in your browser. Pass `--with-token` to read a CLI token from standard input. Create or revoke tokens on your [account page](https://gh-lookout.conao3.com/account).
 - `gh lookout wait [OWNER/REPO SHA] [--timeout 1800] [--json]` waits until all workflow runs on the commit settle and exits with the commit's verdict. Accepts a full 40-character SHA or a prefix of at least 7 hexadecimal characters. With neither argument, it uses the current Git repository's GitHub `origin` and `HEAD`.
 - `gh lookout status [OWNER/REPO [SHA]] [--json]` shows recent commits across your watched owners, or the state of one repository or commit. Use `gh lookout status --head [--json]` to show the status of the current Git repository's GitHub `origin` and `HEAD`. This reads the relay's cached status; use `wait` to start watching a commit.
 
@@ -31,7 +31,7 @@ Install the [gh-lookout GitHub App](https://github.com/apps/gh-lookout/installat
 
 ## Configuration
 
-The CLI connects to [lookout.conao3.com](https://lookout.conao3.com) by default and stores `url` and `token` in `~/.config/gh-lookout/config.toml` (or `$XDG_CONFIG_HOME/gh-lookout/config.toml`) with mode `0600`. Set `GH_LOOKOUT_URL` or `GH_LOOKOUT_TOKEN` to override the saved values.
+The CLI connects to [gh-lookout.conao3.com](https://gh-lookout.conao3.com) by default and stores `url` and `token` in `~/.config/gh-lookout/config.toml` (or `$XDG_CONFIG_HOME/gh-lookout/config.toml`) with mode `0600`. Set `GH_LOOKOUT_URL` or `GH_LOOKOUT_TOKEN` to override the saved values.
 
 ## Quota
 
