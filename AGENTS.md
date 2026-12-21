@@ -12,7 +12,7 @@
 ## Layout
 
 - `lean/Lookout/Model.lean`: standalone Lean 4 verdict model and theorems. Compiled to `relay/src/_lean/Lookout/Model.ts` via `leanfran-typescript project generate --lake-dir lean --output-dir relay/src/_lean --modules Lookout.Model`. Commit generated files after changing the model.
-- `audit/Audit/Model.lean`: runs `#assay` on `latest`, `verdict`, and `passedConclusion` using `lean-leanassay` at `bec28b8c18267608db23af7d22b989170011a2d2`. `make audit` runs `lake -d audit build --wfail` with `assay.failOnHole` and a 60-second per-mutant timeout. The sampler favors repeated run IDs and attempt numbers to exercise retry ordering and pending runs.
+- `audit/Audit/Model.lean`: runs `#assay` on `latest`, `verdict`, and `passedConclusion` using `lean-leanassay` at `da091b2d76c449ecb2894de1e7f9650c5a2edb0f`. `make audit` runs `lake -d audit build --wfail` with `assay.failOnHole` and a 60-second per-mutant timeout. The sampler favors repeated run IDs and attempt numbers to exercise retry ordering and pending runs.
 - `relay/src/index.ts`: Cloudflare Worker entry point (`POST /github`, `POST /sponsors`, `GET /ws/wait`, `GET /api/status`, `GET /api/cli/whoami`, CLI device auth `/api/cli/login/*` and `/cli/verify`, and web UI `/`, `/account`, `/signin`, `/callback`).
 - `relay/src/owner.ts`: `Owner` Durable Object (WebSocket Hibernation wait, 14-day run state, GitHub App installation cache, shared `ETag` 304 polling with `15s -> 30s -> 60s` backoff for external public repos, and CLI device auth codes under `"__cli_auth"`).
 - `relay/src/user.ts`: `User` Durable Object (GitHub OAuth tokens + refresh, 24-hour private repo read-access cache, weekly quota, and up to 20 hashed named CLI tokens).

@@ -1,4 +1,4 @@
-import Assay
+import Leanassay
 import Lookout.Model
 
 open Plausible
