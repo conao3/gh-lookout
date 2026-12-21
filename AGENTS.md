@@ -7,7 +7,7 @@
 - Format: `nix develop --command make format`.
 - Build the CLI package: `nix build`.
 - Deploy the hosted Worker: `gh workflow run deploy.yml --ref master`.
-- Release CLI binaries: `gh workflow run release.yml --ref master -f version_bump=patch` (GitHub Release with the binaries `gh extension install` uses).
+- Release CLI binaries: `gh workflow run release.yml --ref master -f version_bump=patch` (publishes to crates.io and attaches the extension binaries to the GitHub Release).
 
 ## Layout
 

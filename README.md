@@ -12,6 +12,8 @@ gh lookout login
 gh lookout wait OWNER/REPO SHA
 ```
 
+For the standalone CLI, run `cargo install gh-lookout` and use `gh-lookout` in place of `gh lookout` in the examples.
+
 Install the [gh-lookout GitHub App](https://github.com/apps/gh-lookout/installations/new) for private repositories and zero-API webhook updates. Lookout verifies your GitHub read access before returning results for any private repository.
 
 ## Commands
@@ -65,3 +67,7 @@ cd relay
 nix develop .. --command vp install --frozen-lockfile
 nix develop .. --command ./node_modules/.bin/wrangler deploy --dry-run
 ```
+
+## Release
+
+From `master`, run `gh workflow run release.yml --ref master -f version_bump=patch` to publish the crate and attach the extension binaries to the GitHub Release.
