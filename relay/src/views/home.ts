@@ -119,7 +119,7 @@ export function homePage({ free, delayMinutes, login, publicUrl }: HomeSettings)
         <div class="term" aria-label="Example terminal session">
           <div class="term-bar"><i></i><i></i><i></i><span>agent@workstation</span></div>
           <pre><span class="p">$</span> git push
-<span class="p">$</span> gh lookout wait conao3/gh-lookout f5c4255
+<span class="p">$</span> gh lookout wait
 conao3/gh-lookout f5c4255 <span class="g">success</span>
   CI <span class="g">success</span> <span class="b">.../actions/runs/46111336090</span>
   Release <span class="g">success</span> <span class="b">.../actions/runs/46111652418</span>
@@ -132,7 +132,7 @@ conao3/gh-lookout f5c4255 <span class="g">success</span>
     <section class="section" id="set-up">
       <div class="eyebrow">Set up</div>
       <h2>Three steps</h2>
-      <p>No daemon, no local database, and no public endpoint on your machine.</p>
+      <p>Hosted webhook relay and WebSocket delivery, ready from any terminal.</p>
       <div class="steps">
         <div class="box">
           <div class="box-body">
@@ -148,7 +148,7 @@ conao3/gh-lookout f5c4255 <span class="g">success</span>
             <div class="step-title"><span class="step-n">2</span>Install the GitHub App</div>
             <p class="muted">
               Install the App for private repositories and zero-API webhook updates. Public
-              repositories work without it.
+              repositories work out of the box via shared polling.
             </p>
             <a class="btn" href="${INSTALL_URL}">${icon("github")}github.com/apps/gh-lookout</a>
           </div>
@@ -157,9 +157,10 @@ conao3/gh-lookout f5c4255 <span class="g">success</span>
           <div class="box-body">
             <div class="step-title"><span class="step-n">3</span>Wait for CI</div>
             <p class="muted">
-              Run <code>wait</code> from any terminal, SSH session, or coding agent.
+              Run <code>wait</code> inside your Git checkout, or pass
+              <code>OWNER/REPO SHA</code> from anywhere.
             </p>
-            <code class="step-code">gh lookout wait OWNER/REPO SHA<br />gh lookout status</code>
+            <code class="step-code">gh lookout wait<br />gh lookout status --head</code>
           </div>
         </div>
       </div>

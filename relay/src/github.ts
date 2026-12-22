@@ -17,9 +17,13 @@ function base64url(bytes: ArrayBuffer | Uint8Array): string {
   return btoa(text).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "")
 }
 
-function fromBase64url(text: string): Uint8Array {
+function fromBase64url(text: string): Uint8Array<ArrayBuffer> | null {
+  if (!text || !/^[A-Za-z0-9_-]+$/.test(text) || text.length % 4 === 1) return null
   const padded = text.replaceAll("-", "+").replaceAll("_", "/") + "===".slice((text.length + 3) % 4)
-  return Uint8Array.from(atob(padded), (c) => c.charCodeAt(0))
+  const decoded = atob(padded)
+  const bytes = new Uint8Array(new ArrayBuffer(decoded.length))
+  for (let i = 0; i < decoded.length; i++) bytes[i] = decoded.charCodeAt(i)
+  return bytes
 }
 
 export async function appJwt(appId: string, pem: string, now = Date.now()): Promise<string> {
@@ -144,10 +148,30 @@ export async function readSession<T>(
   token: string,
   schema: z.ZodType<T>,
 ): Promise<T | null> {
-  const [body, mac] = token.split(".")
-  if (!body || !mac || (await sessionMac(secret, body)) !== mac) return null
-  const parsed = schema.safeParse(JSON.parse(new TextDecoder().decode(fromBase64url(body))))
-  return parsed.success ? parsed.data : null
+  if (!secret) return null
+  const parts = token.split(".")
+  if (parts.length !== 2) return null
+  const [body, mac] = parts
+  if (!body || !mac) return null
+  const bodyBytes = fromBase64url(body)
+  const macBytes = fromBase64url(mac)
+  if (!bodyBytes || !macBytes || macBytes.byteLength !== 32) return null
+  try {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      encoder.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["verify"],
+    )
+    const valid = await crypto.subtle.verify("HMAC", key, macBytes, encoder.encode(body))
+    if (!valid) return null
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bodyBytes)
+    const parsed = schema.safeParse(JSON.parse(text))
+    return parsed.success ? parsed.data : null
+  } catch {
+    return null
+  }
 }
 
 export interface OAuthTokens {

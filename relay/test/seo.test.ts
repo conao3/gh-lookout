@@ -80,7 +80,9 @@ it("keeps private URLs out of public discovery documents", async () => {
     `Sitemap: ${origin}/sitemap.xml`,
   ])
     expect(robots).toContain(value)
-  expect(await read("/llms.txt")).toContain("gh lookout wait")
+  const llms = await read("/llms.txt")
+  expect(llms).toContain("`gh lookout wait`")
+  expect(llms).toContain("`gh lookout status --head`")
 })
 
 it("serves versioned assets and real icons with distinct cache lifetimes", async () => {

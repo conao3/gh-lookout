@@ -49,13 +49,13 @@ export function llmsTxt(publicUrl: string, free: number, delayMinutes: number): 
 
 ## When to use
 
-Use gh-lookout when your agents or scripts need to wait for GitHub Actions after a push. Run \`gh lookout wait OWNER/REPO SHA\` to get the commit's CI result.
+Use gh-lookout when your agents or scripts need to wait for GitHub Actions after a push. Run \`gh lookout wait\` inside a Git checkout (or \`gh lookout wait OWNER/REPO SHA\` from anywhere) to get the commit's CI result.
 
 ## How it works
 
 1. Install the CLI and run \`gh lookout login\`.
-2. Install the GitHub App for private repositories and webhook updates. Lookout polls public repositories without the App.
-3. Run \`gh lookout wait OWNER/REPO SHA\` to wait for CI, or \`gh lookout status\` to see recent commits.
+2. Install the GitHub App for private repositories and webhook updates. Lookout polls public repositories via shared ETag checks.
+3. Run \`gh lookout wait\` (or \`gh lookout wait OWNER/REPO SHA\`) to wait for CI, or \`gh lookout status --head\` and \`gh lookout status\` to see cached commits.
 
 Each account gets immediate results for the first ${free} completed ${runs} per week. Extra results have a ${delayMinutes}-minute delay. The allowance resets on Monday at 00:00 UTC. GitHub Sponsors get immediate results for every run.
 

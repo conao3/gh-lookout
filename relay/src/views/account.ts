@@ -160,11 +160,27 @@ export function accountPage(login: string, usage: Usage, tokens: (CliToken & { i
             <p>Sign out every terminal using gh-lookout immediately.</p>
           </div>
           <div class="ctrl">
-            <form class="inline" method="post" action="/account/tokens/revoke-all">
-              <button class="btn danger" type="submit" ${tokens.length === 0 ? "disabled" : ""}>
-                Revoke all tokens
-              </button>
-            </form>
+            <details class="confirm">
+              <summary class="btn danger">Revoke all tokens</summary>
+              <div class="confirm-panel">
+                <p>
+                  ${
+                    tokens.length === 0
+                      ? "There are no active CLI tokens to revoke."
+                      : `Revoke all ${tokens.length} active CLI ${tokens.length === 1 ? "token" : "tokens"}?`
+                  }
+                </p>
+                <form class="inline" method="post" action="/account/tokens/revoke-all">
+                  <button
+                    class="btn danger solid"
+                    type="submit"
+                    ${tokens.length === 0 ? "disabled" : ""}
+                  >
+                    Confirm revoke all
+                  </button>
+                </form>
+              </div>
+            </details>
           </div>
         </div>
         <div class="rowi">
@@ -173,9 +189,15 @@ export function accountPage(login: string, usage: Usage, tokens: (CliToken & { i
             <p>Clear your GitHub authorization, permission cache, and all CLI tokens.</p>
           </div>
           <div class="ctrl">
-            <form class="inline" method="post" action="/account/disconnect">
-              <button class="btn danger" type="submit">Disconnect GitHub</button>
-            </form>
+            <details class="confirm">
+              <summary class="btn danger">Disconnect GitHub</summary>
+              <div class="confirm-panel">
+                <p>Disconnect ${login} and revoke every CLI token?</p>
+                <form class="inline" method="post" action="/account/disconnect">
+                  <button class="btn danger solid" type="submit">Confirm disconnect</button>
+                </form>
+              </div>
+            </details>
           </div>
         </div>
       </div>

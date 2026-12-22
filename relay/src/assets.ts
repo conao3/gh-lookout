@@ -72,9 +72,16 @@ code, .code { font-family: var(--mono); font-size: 0.875rem; background: var(--b
 .btn.primary { background: var(--success-btn); border-color: rgba(31,35,40,.15); color: #ffffff; }
 .btn.dark { background: var(--emphasis); border-color: var(--emphasis); color: var(--on-emphasis); }
 .btn.danger { color: var(--danger); }
+.btn.danger.solid { background: var(--danger); border-color: rgba(31,35,40,.15); color: #ffffff; }
 .btn.sponsor { color: var(--sponsors); }
 .btn.block { width: 100%; }
 form.inline { display: inline; margin: 0; }
+.confirm { position: relative; }
+.confirm summary { list-style: none; }
+.confirm summary::-webkit-details-marker { display: none; }
+.confirm[open] > summary { background: var(--danger-bg); border-color: var(--danger-border); }
+.confirm-panel { margin-top: 8px; padding: 12px; border: 1px solid var(--danger-border); border-radius: 6px; background: var(--bg-muted); display: flex; align-items: center; justify-content: flex-end; gap: 12px; flex-wrap: wrap; }
+.confirm-panel p { margin: 0; font-size: 0.875rem; color: var(--fg); }
 
 .label { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px; border-radius: 999px; border: 1px solid; font-size: 0.8125rem; font-weight: 500; white-space: nowrap; }
 .label.ok { color: var(--success); border-color: var(--success-border); background: var(--success-bg); }

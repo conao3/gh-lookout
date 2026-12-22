@@ -168,7 +168,15 @@ function json(data: unknown, status = 200) {
   return Response.json(data, { status, headers: NO_STORE })
 }
 
-function errorResponse(error: unknown) {
+function sanitizeLogMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : "unknown error"
+  return raw
+    .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
+    .replace(/\b(?:lkt|gh[pousr])_[A-Za-z0-9_]+\b/g, "[redacted]")
+    .slice(0, 300)
+}
+
+function errorResponse(error: unknown, request?: Request) {
   if (error instanceof RequestError) {
     return new Response(error.message, {
       status: error.status,
@@ -184,7 +192,17 @@ function errorResponse(error: unknown) {
       headers: { ...NO_STORE, "Retry-After": String(retrySeconds) },
     })
   }
-  console.error("Lookout request failed", error instanceof Error ? error.name : "unknown error")
+  const path = request ? new URL(request.url).pathname : undefined
+  console.error(
+    JSON.stringify({
+      event: "request_failed",
+      ...(request ? { method: request.method } : {}),
+      ...(path ? { path } : {}),
+      error: error instanceof Error ? error.name : "UnknownError",
+      message: sanitizeLogMessage(error),
+      ...(gh ? { githubStatus: gh.status, githubKind: gh.kind } : {}),
+    }),
+  )
   return new Response("Lookout could not complete the request", { status: 502, headers: NO_STORE })
 }
 
@@ -327,7 +345,7 @@ export class Owner extends DurableObject<Env> {
       this.ctx.waitUntil(user(this.env, identity.userId).recordWatchedOwner(ownerName(query.repo)))
       return response
     } catch (error) {
-      return errorResponse(error)
+      return errorResponse(error, request)
     }
   }
 
@@ -520,11 +538,33 @@ function signIn(env: Env, next: string) {
   ])
 }
 
+const CLEAR_STATE_COOKIE = `${STATE_COOKIE}=; Path=/callback; HttpOnly; Secure; SameSite=Lax; Max-Age=0`
+
 async function callback(request: Request, env: Env, url: URL) {
+  if (url.searchParams.has("error")) {
+    return htmlResponse(
+      errorPage(
+        null,
+        "Sign-in cancelled",
+        "GitHub sign-in was not authorized. Return home or try signing in again.",
+      ),
+      400,
+      { ...NO_STORE, "Set-Cookie": CLEAR_STATE_COOKIE },
+    )
+  }
   const code = url.searchParams.get("code")
   const state = url.searchParams.get("state")
-  const [saved, next] = (cookieValue(request, STATE_COOKIE) ?? "").split(".")
+  const rawState = cookieValue(request, STATE_COOKIE) ?? ""
+  const dot = rawState.indexOf(".")
+  const saved = dot === -1 ? rawState : rawState.slice(0, dot)
+  const encodedNext = dot === -1 ? "" : rawState.slice(dot + 1)
   if (!code || !state || saved !== state) return redirect("/signin")
+  let decodedNext = ""
+  try {
+    decodedNext = decodeURIComponent(encodedNext)
+  } catch {
+    decodedNext = ""
+  }
   try {
     const tokens = await exchangeCode(env.CLIENT_ID, env.CLIENT_SECRET, code)
     const [account, installations] = await Promise.all([
@@ -532,15 +572,25 @@ async function callback(request: Request, env: Env, url: URL) {
       listUserInstallations(tokens.accessToken),
     ])
     await user(env, account.id).signIn(account, tokens, installations, Date.now())
-    return redirect(returnPath(decodeURIComponent(next ?? "")), [
+    return redirect(returnPath(decodedNext), [
       await sessionCookie(env.SESSION_SECRET, {
         login: account.login,
         userId: account.id,
         exp: Date.now() + SESSION_SECONDS * 1000,
       }),
-      `${STATE_COOKIE}=; Path=/callback; HttpOnly; Secure; SameSite=Lax; Max-Age=0`,
+      CLEAR_STATE_COOKIE,
     ])
-  } catch {
+  } catch (error) {
+    const gh = asGitHubError(error)
+    console.error(
+      JSON.stringify({
+        event: "oauth_callback_failed",
+        path: "/callback",
+        error: error instanceof Error ? error.name : "UnknownError",
+        message: sanitizeLogMessage(error),
+        ...(gh ? { githubStatus: gh.status, githubKind: gh.kind } : {}),
+      }),
+    )
     return htmlResponse(
       errorPage(
         null,
@@ -548,7 +598,7 @@ async function callback(request: Request, env: Env, url: URL) {
         "GitHub sign-in could not be completed. Try signing in again.",
       ),
       502,
-      NO_STORE,
+      { ...NO_STORE, "Set-Cookie": CLEAR_STATE_COOKIE },
     )
   }
 }
@@ -562,7 +612,14 @@ async function deviceApi(request: Request, env: Env, path: string) {
     const ipHash = (await tokenHash(`cli_ip:${ip}`)).slice(0, 32)
     const device = await deviceOwner(env).startDevice(input.data.label ?? "CLI", ipHash)
     if (!device) throw new RequestError(429, "Too many sign-in requests. Try again shortly")
-    return json({ ...device, verification_uri: new URL("/cli/verify", env.PUBLIC_URL).toString() })
+    const verificationUrl = new URL("/cli/verify", env.PUBLIC_URL)
+    const completeUrl = new URL(verificationUrl)
+    completeUrl.searchParams.set("code", device.user_code)
+    return json({
+      ...device,
+      verification_uri: verificationUrl.toString(),
+      verification_uri_complete: completeUrl.toString(),
+    })
   }
   const input = z.object({ device_code: DeviceCode }).safeParse(body)
   if (!input.success) throw new RequestError(400, "Invalid device code")
@@ -648,16 +705,46 @@ async function accountAction(request: Request, env: Env, session: Session, path:
   throw new RequestError(404, "Page not found")
 }
 
+const POST_ONLY_PATHS = new Set([
+  "/github",
+  "/sponsors",
+  "/api/cli/login/start",
+  "/api/cli/login/poll",
+  "/signout",
+  "/account/disconnect",
+  "/account/tokens/revoke-all",
+  "/account/tokens/revoke",
+  "/account/tokens/create",
+])
+
+const GET_ONLY_PATHS = new Set([
+  "/ws/wait",
+  "/api/status",
+  "/api/cli/whoami",
+  "/signin",
+  "/callback",
+])
+
 async function route(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url)
   const path = url.pathname
-  if (request.method === "POST") {
+  const { method } = request
+  if (POST_ONLY_PATHS.has(path) && method !== "POST") {
+    throw new RequestError(405, "Method not allowed", { Allow: "POST" })
+  }
+  if (GET_ONLY_PATHS.has(path) && method !== "GET") {
+    throw new RequestError(405, "Method not allowed", { Allow: "GET" })
+  }
+  if (method === "POST") {
     if (path === "/github") return githubWebhook(request, env)
     if (path === "/sponsors") return sponsorsWebhook(request, env)
     if (path === "/api/cli/login/start" || path === "/api/cli/login/poll") {
       if (request.headers.has("Origin") && !sameOrigin(request, env.PUBLIC_URL))
         throw new RequestError(403, "Cross-site request")
       return deviceApi(request, env, path)
+    }
+    if (path !== "/signout" && path !== "/cli/verify" && !path.startsWith("/account/")) {
+      throw new RequestError(405, "Method not allowed", { Allow: "GET, HEAD" })
     }
     if (!sameOrigin(request, env.PUBLIC_URL)) throw new RequestError(403, "Cross-site request")
     if (path === "/signout") return redirect("/", [clearCookie])
@@ -667,9 +754,11 @@ async function route(request: Request, env: Env): Promise<Response> {
     return accountAction(request, env, session, path)
   }
 
-  if (request.method !== "GET" && request.method !== "HEAD")
-    throw new RequestError(405, "Method not allowed")
-  if (path === "/ws/wait" && request.method === "GET") {
+  if (method !== "GET" && method !== "HEAD") {
+    const allow = path === "/cli/verify" ? "GET, HEAD, POST" : "GET, HEAD"
+    throw new RequestError(405, "Method not allowed", { Allow: allow })
+  }
+  if (path === "/ws/wait") {
     const repo = url.searchParams.get("repo") ?? ""
     if (!validRepo(repo)) {
       await authenticate(request, env)
@@ -677,8 +766,8 @@ async function route(request: Request, env: Env): Promise<Response> {
     }
     return owner(env, ownerName(repo)).fetch(request)
   }
-  if (path === "/api/status" && request.method === "GET") return statusApi(request, env, url)
-  if (path === "/api/cli/whoami" && request.method === "GET") {
+  if (path === "/api/status") return statusApi(request, env, url)
+  if (path === "/api/cli/whoami") {
     const { login, userId } = await authenticate(request, env)
     return json({ login, user_id: userId })
   }
@@ -727,7 +816,7 @@ async function route(request: Request, env: Env): Promise<Response> {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const response = await route(request, env).catch(errorResponse)
+    const response = await route(request, env).catch((error) => errorResponse(error, request))
     // Responses forwarded from the wait Durable Object can have immutable headers.
     if (new URL(request.url).pathname === "/ws/wait") return response
     const publicUrl = env.PUBLIC_URL.replace(/\/+$/, "")

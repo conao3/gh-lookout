@@ -1494,3 +1494,170 @@ describe("batch 2 concurrency, polling precision, storage pruning, and DoS limit
     expect(otherIp.status).toBe(200)
   })
 })
+
+describe("batch 3 HTTP hardening, observability, and Web UI safety", () => {
+  it("verifies session HMACs in constant time, rejects empty secrets, hardens OAuth/HTTP methods, logs structured errors, and protects Danger zone actions", async () => {
+    const publicUrl = "https://lookout.test"
+    const sessionSecret = "session-secret"
+    const users = namespace((ctx) => new User(ctx, env))
+    const owners = namespace((ctx) => new Owner(ctx, env))
+    const sponsorsNs = namespace((ctx) => new Sponsors(ctx, env))
+    vi.stubGlobal(
+      "WebSocketRequestResponsePair",
+      class {
+        constructor(
+          public request: string,
+          public response: string,
+        ) {}
+      },
+    )
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+    const env = {
+      USERS: users,
+      OWNERS: owners,
+      SPONSORS: sponsorsNs,
+      SESSION_SECRET: sessionSecret,
+      WEBHOOK_SECRET: "webhook-secret",
+      PUBLIC_URL: publicUrl,
+      CLIENT_ID: "client-id",
+      CLIENT_SECRET: "client-secret",
+      FREE_COMPLETED_PER_WEEK: "500",
+      DELAY_SECONDS: "600",
+      MAINTAINER: "conao3",
+    } as unknown as Env
+
+    // Empty secret rejected by verify().
+    const sig = await sign("non-empty", "payload")
+    expect(await verify("", "payload", sig)).toBe(false)
+
+    const validCookie =
+      (
+        await sessionCookie(sessionSecret, {
+          login: "octocat",
+          userId: 12,
+          exp: Date.now() + 60_000,
+        })
+      ).split(";")[0] ?? ""
+    await users.get("12").signIn(
+      { id: 12, login: "octocat" },
+      {
+        accessToken: "ghu_mock",
+        refreshToken: null,
+        accessExpiresAt: null,
+        refreshExpiresAt: null,
+      },
+      [],
+      Date.now(),
+    )
+
+    // Tampered, malformed, and extra-dot session cookies redirect to /signin cleanly.
+    for (const badCookie of [
+      `${validCookie}x`,
+      `${validCookie}.extra`,
+      "lookout_session=!!!.!!!",
+      "lookout_session=e30.invalidmac",
+    ]) {
+      const res = await worker.fetch(
+        new Request(`${publicUrl}/account`, { headers: { Cookie: badCookie } }),
+        env,
+      )
+      expect(res.status).toBe(303)
+      expect(res.headers.get("Location")).toBe("/signin")
+    }
+
+    // /callback?error=access_denied displays an error page and clears STATE_COOKIE instead of looping to /signin.
+    const denied = await worker.fetch(new Request(`${publicUrl}/callback?error=access_denied`), env)
+    expect(denied.status).toBe(400)
+    expect(denied.headers.get("Set-Cookie")).toContain("Max-Age=0")
+    expect(await denied.text()).toContain("Sign-in cancelled")
+
+    // Invalid Content-Type on form POST returns 400 instead of 502.
+    const badForm = await worker.fetch(
+      new Request(`${publicUrl}/account/tokens/create`, {
+        method: "POST",
+        headers: {
+          Cookie: validCookie,
+          Origin: publicUrl,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ label: "bad" }),
+      }),
+      env,
+    )
+    expect(badForm.status).toBe(400)
+
+    // HEAD /signin, HEAD /callback, GET /github, HEAD /api/status return 405 without side effects.
+    const headSignin = await worker.fetch(
+      new Request(`${publicUrl}/signin`, { method: "HEAD" }),
+      env,
+    )
+    expect(headSignin.status).toBe(405)
+    expect(headSignin.headers.get("Set-Cookie")).toBeNull()
+    expect(
+      (await worker.fetch(new Request(`${publicUrl}/callback`, { method: "HEAD" }), env)).status,
+    ).toBe(405)
+    expect((await worker.fetch(new Request(`${publicUrl}/github`), env)).status).toBe(405)
+    expect(
+      (await worker.fetch(new Request(`${publicUrl}/api/status`, { method: "HEAD" }), env)).status,
+    ).toBe(405)
+
+    // /api/cli/login/start returns verification_uri_complete.
+    const startLogin = await worker.fetch(
+      new Request(`${publicUrl}/api/cli/login/start`, {
+        method: "POST",
+        body: JSON.stringify({ label: "Devbox" }),
+      }),
+      env,
+    )
+    expect(startLogin.status).toBe(200)
+    const loginData = await startLogin.json<{
+      user_code: string
+      verification_uri: string
+      verification_uri_complete: string
+    }>()
+    expect(loginData.verification_uri).toBe(`${publicUrl}/cli/verify`)
+    expect(loginData.verification_uri_complete).toBe(
+      `${publicUrl}/cli/verify?code=${loginData.user_code}`,
+    )
+
+    // Account page wraps destructive Danger zone actions in <details class="confirm"> and contains no forbidden characters.
+    const accountHtml = await (
+      await worker.fetch(
+        new Request(`${publicUrl}/account`, { headers: { Cookie: validCookie } }),
+        env,
+      )
+    ).text()
+    expect(accountHtml).toMatch(
+      /<details class="confirm">[\s\S]*?action="\/account\/tokens\/revoke-all"[\s\S]*?<\/details>/,
+    )
+    expect(accountHtml).toMatch(
+      /<details class="confirm">[\s\S]*?action="\/account\/disconnect"[\s\S]*?<\/details>/,
+    )
+    expect(accountHtml).not.toMatch(/[\u00b7\u30fb\u2014]/u)
+
+    // Home page reflects argumentless wait and status --head.
+    const homeHtml = await (await worker.fetch(new Request(`${publicUrl}/`), env)).text()
+    expect(homeHtml).toContain("gh lookout wait<br />gh lookout status --head")
+
+    // Structured error logging on callback failure omits secrets and includes route/status metadata.
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {})
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(null, { status: 503 })),
+    )
+    const failedCallback = await worker.fetch(
+      new Request(`${publicUrl}/callback?code=oauth_code&state=state123`, {
+        headers: { Cookie: "lookout_oauth_state=state123.%2Faccount" },
+      }),
+      env,
+    )
+    expect(failedCallback.status).toBe(502)
+    expect(errorSpy).toHaveBeenCalled()
+    const logged = String(errorSpy.mock.calls[0]?.[0] ?? "")
+    expect(logged).toContain('"path":"/callback"')
+    expect(logged).toContain('"githubStatus":503')
+    expect(logged).not.toContain("client-secret")
+    expect(logged).not.toContain("oauth_code")
+    errorSpy.mockRestore()
+  })
+})

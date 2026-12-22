@@ -50,17 +50,31 @@ export async function sign(secret: string, body: string): Promise<string> {
   return `sha256=${hex(await hmac(secret, body))}`
 }
 
+function fromHex(text: string): Uint8Array<ArrayBuffer> | null {
+  if (text.length % 2 !== 0 || !/^[a-f\d]+$/i.test(text)) return null
+  const out = new Uint8Array(new ArrayBuffer(text.length / 2))
+  for (let i = 0; i < text.length; i += 2) {
+    out[i / 2] = Number.parseInt(text.slice(i, i + 2), 16)
+  }
+  return out
+}
+
 export async function verify(
   secret: string,
   body: string,
   header: string | null,
 ): Promise<boolean> {
-  if (header === null || !header.startsWith("sha256=")) return false
-  const expected = await sign(secret, body)
-  if (expected.length !== header.length) return false
-  let diff = 0
-  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ header.charCodeAt(i)
-  return diff === 0
+  if (!secret || header === null || !header.startsWith("sha256=")) return false
+  const signature = fromHex(header.slice(7))
+  if (!signature || signature.byteLength !== 32) return false
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["verify"],
+  )
+  return crypto.subtle.verify("HMAC", key, signature, encoder.encode(body))
 }
 
 export function weekOf(ms: number): string {
