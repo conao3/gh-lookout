@@ -5,7 +5,10 @@ import { SponsorsCore, type Store, type TransactionalStore } from "../src/core.t
 import {
   GitHubError,
   NOT_FOUND_OR_PRIVATE_MESSAGE,
+  clearGitHubCaches,
+  installationToken,
   isSponsoredBy,
+  listUserInstallations,
   repoAccess,
   resolveSha,
 } from "../src/github.ts"
@@ -50,12 +53,21 @@ class Memory implements TransactionalStore {
   async put(key: string, value: unknown) {
     this.data.set(key, structuredClone(value))
   }
-  async delete(key: string) {
+  async delete(key: string | string[]): Promise<boolean | number> {
+    if (Array.isArray(key)) {
+      if (key.length > 128) throw new RangeError("Exceeded 128 keys in a single delete batch")
+      let removed = 0
+      for (const item of key) {
+        if (this.data.delete(item)) removed++
+      }
+      return removed
+    }
     return this.data.delete(key)
   }
   async list<T>({ prefix, limit }: { prefix: string; limit?: number }): Promise<Map<string, T>> {
     return new Map(
       [...this.data]
+        .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
         .filter(([key]) => key.startsWith(prefix))
         .slice(0, limit)
         // oxlint-disable-next-line typescript/no-unsafe-type-assertion
@@ -1058,5 +1070,427 @@ describe("batch 1 security and cache invariants", () => {
     expect(await sponsorsNs.get("global").isSponsor(account)).toBe(true)
     expect((await sendSponsor("cancelled")).status).toBe(202)
     expect(await sponsorsNs.get("global").isSponsor(account)).toBe(false)
+  })
+})
+
+describe("batch 2 concurrency, polling precision, storage pruning, and DoS limits", () => {
+  afterEach(() => clearGitHubCaches())
+
+  it("does not block incoming workflow webhooks while an external poll HTTP fetch is delayed", async () => {
+    let releasePoll!: () => void
+    const pollGate = new Promise<void>((resolve) => {
+      releasePoll = resolve
+    })
+    const { core, sockets } = fixture({
+      installation: async (target) => (target.includes("Installed") ? 55 : null),
+    })
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: URL) => {
+        if (url.pathname.endsWith("/actions/runs")) {
+          await pollGate
+          return runResponse("in_progress", null)
+        }
+        return Response.json({ private: false })
+      }),
+    )
+
+    // Register a webhook waiter on Example/Installed first.
+    await core.wait(identity, { ...options, repo: "Example/Installed" }, start)
+    expect(sockets[0]?.messages).toHaveLength(1)
+
+    // Start a slow (8s+) poll wait on Example/Public that blocks on external GitHub HTTP fetch.
+    let pollResolved = false
+    const slowPollWait = core
+      .wait(identity, { ...options, repo: "Example/Public" }, start)
+      .then(() => {
+        pollResolved = true
+      })
+
+    // Yield microtasks so slowPollWait is suspended inside fetch("/actions/runs").
+    for (let i = 0; i < 5; i++) await Promise.resolve()
+    expect(pollResolved).toBe(false)
+
+    // A workflow webhook for Example/Installed must complete immediately without waiting for slowPollWait.
+    await core.workflow(
+      "fast-webhook",
+      run({ repo: "Example/Installed", status: "action_required", conclusion: null }),
+      55,
+      false,
+    )
+    expect(pollResolved).toBe(false)
+    expect(sockets[0]?.messages[1]).toMatchObject({
+      type: "result",
+      commit: { repo: "Example/Installed", outcome: "action_required" },
+    })
+
+    releasePoll()
+    await slowPollWait
+    expect(pollResolved).toBe(true)
+  })
+
+  it("caches installation tokens with a 5-minute safety margin and stops pagination safely", async () => {
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const text = String(input)
+      if (text.includes("/users/")) {
+        expect(text).toContain("conao3%2Fspecial")
+        return Response.json({ id: 99 })
+      }
+      if (text.includes("/access_tokens")) {
+        return Response.json({
+          token: "ghs_cached",
+          expires_at: new Date(start + 3600_000).toISOString(),
+        })
+      }
+      // Inflated total_count without Link header and <100 items must not loop further.
+      return Response.json({
+        total_count: 5000,
+        installations: [
+          { id: 1, account: { id: 1, login: "Example" }, repository_selection: "all" },
+        ],
+      })
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    expect(await installationToken("jwt", "conao3/special", start)).toBe("ghs_cached")
+    expect(await installationToken("jwt", "conao3/special", start + 50 * 60_000)).toBe("ghs_cached")
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    // Within 5 minutes of expiry, installationToken refreshes.
+    expect(await installationToken("jwt", "conao3/special", start + 56 * 60_000)).toBe("ghs_cached")
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+
+    const installs = await listUserInstallations("ghu_mock")
+    expect(installs).toHaveLength(1)
+    expect(fetchMock).toHaveBeenCalledTimes(5)
+  })
+
+  it("settles historical completed polls immediately, guards status/attempt regressions, falls back across rate-limited waiters, and paginates runs", async () => {
+    // 1. Historical completed public commit (completed 10 minutes ago) returns result immediately without alarm wait.
+    const tenMinAgo = new Date(start - 600_000).toISOString()
+    let pageCalls = 0
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: URL) => {
+        if (url.pathname.endsWith("/actions/runs")) {
+          pageCalls++
+          const page = Number(url.searchParams.get("page") ?? "1")
+          if (page === 1) {
+            const firstPage = Array.from({ length: 100 }, (_, i) => ({
+              id: i + 1,
+              name: `CI-${i + 1}`,
+              head_sha: sha,
+              head_branch: "main",
+              event: "push",
+              status: "completed",
+              conclusion: "success",
+              html_url: `https://github.com/Example/Project/actions/runs/${i + 1}`,
+              updated_at: tenMinAgo,
+            }))
+            return Response.json(
+              { total_count: 105, workflow_runs: firstPage },
+              {
+                headers: {
+                  ETag: '"page1-etag"',
+                  Link: `<https://api.github.com/repos/${repo}/actions/runs?head_sha=${sha}&per_page=100&page=2>; rel="next"`,
+                },
+              },
+            )
+          }
+          const secondPage = Array.from({ length: 5 }, (_, i) => ({
+            id: 101 + i,
+            name: `CI-${101 + i}`,
+            head_sha: sha,
+            head_branch: "main",
+            event: "push",
+            status: "completed",
+            conclusion: "success",
+            html_url: `https://github.com/Example/Project/actions/runs/${101 + i}`,
+            updated_at: tenMinAgo,
+          }))
+          return Response.json({ total_count: 105, workflow_runs: secondPage })
+        }
+        return Response.json({ private: false })
+      }),
+    )
+    const historic = fixture({ installation: async () => null })
+    await historic.core.wait(identity, options, start)
+    expect(pageCalls).toBe(2)
+    expect(historic.sockets[0]?.messages[0]).toMatchObject({
+      type: "result",
+      commit: { outcome: "succeeded" },
+    })
+    expect((await historic.core.status(12, repo, sha))[0]?.runs).toHaveLength(105)
+    expect((await historic.store.list({ prefix: "poll:" })).size).toBe(0)
+    expect(historic.store.alarm).toBe(start + 86_400_000)
+
+    // 2. Older run_attempt and same-second status regression do not roll back settled commits.
+    const webhookFix = fixture()
+    await webhookFix.core.workflow(
+      "d1",
+      run({ run_attempt: 2, status: "in_progress", conclusion: null }),
+      55,
+      false,
+    )
+    await webhookFix.core.workflow(
+      "d2",
+      run({ run_attempt: 2, status: "requested", conclusion: null }),
+      55,
+      false,
+    )
+    expect((await webhookFix.core.status(12, repo, sha))[0]?.runs[0]?.status).toBe("in_progress")
+    await webhookFix.core.workflow(
+      "d3",
+      run({ run_attempt: 2, status: "completed", conclusion: "success" }),
+      55,
+      false,
+    )
+    webhookFix.advance(30_000)
+    expect((await webhookFix.core.status(12, repo, sha))[0]?.outcome).toBe("succeeded")
+    // Late webhook for run_attempt: 1 arrives after settle; outcome must remain succeeded immediately.
+    await webhookFix.core.workflow(
+      "d4-late-attempt1",
+      run({ run_attempt: 1, status: "completed", conclusion: "failure" }),
+      55,
+      false,
+    )
+    expect((await webhookFix.core.status(12, repo, sha))[0]?.outcome).toBe("succeeded")
+
+    // 3. Multi-user rate-limit fallback in alarmPoll & 429 Retry-After / existing-state acceptance on wait.
+    const multi = fixture({
+      installation: async () => null,
+      userToken: async (uid) => `ghu_user_${uid}`,
+    })
+    let rateLimitUser12 = false
+    let finishRuns = false
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: URL, init?: RequestInit) => {
+        const authHeader = new Headers(init?.headers).get("Authorization")
+        if (rateLimitUser12 && authHeader === "Bearer ghu_user_12") {
+          return new Response(null, { status: 429, headers: { "Retry-After": "3600" } })
+        }
+        if (url.pathname.endsWith("/actions/runs")) {
+          const targetSha = url.searchParams.get("head_sha") ?? sha
+          return Response.json(
+            {
+              workflow_runs: [
+                {
+                  id: 1,
+                  name: "CI",
+                  head_sha: targetSha,
+                  head_branch: "main",
+                  event: "push",
+                  status: finishRuns ? "completed" : "in_progress",
+                  conclusion: finishRuns ? "success" : null,
+                  html_url: "https://github.com/Example/Project/actions/runs/1",
+                  updated_at: new Date(start).toISOString(),
+                },
+              ],
+            },
+            { headers: { ETag: finishRuns ? '"v2"' : '"v1"' } },
+          )
+        }
+        return Response.json({ private: false })
+      }),
+    )
+    // Fresh commit when rate-limited returns 429 with Retry-After.
+    rateLimitUser12 = true
+    await expect(
+      multi.core.wait(identity, { ...options, sha: "c".repeat(40) }, start),
+    ).rejects.toMatchObject({
+      status: 429,
+      headers: { "Retry-After": "3600" },
+    })
+
+    // Start polling with user 34, then user 12 joins even while user 12 is rate-limited (reuses saved state!).
+    await multi.core.wait({ userId: 34, tokenId: "tok-34" }, options, start)
+    await multi.core.wait(identity, options, start)
+    expect(multi.sockets).toHaveLength(2)
+
+    // Reorder or even if user 12 was first: start a second commit where user 12 connects first, then user 34, then user 12 gets rate-limited before alarm!
+    const sha2 = "d".repeat(40)
+    rateLimitUser12 = false
+    await multi.core.wait(identity, { ...options, sha: sha2 }, start)
+    await multi.core.wait({ userId: 34, tokenId: "tok-34" }, { ...options, sha: sha2 }, start)
+    rateLimitUser12 = true
+    finishRuns = true
+    multi.advance(15_000)
+    await multi.wake().alarm()
+    // User 34's token succeeded in the same alarm(), advancing sha2 to settle!
+    multi.advance(30_000)
+    await multi.wake().alarm()
+    expect(multi.sockets[2]?.messages[1]).toMatchObject({
+      type: "result",
+      commit: { sha: sha2, outcome: "succeeded" },
+    })
+    expect(multi.sockets[3]?.messages[1]).toMatchObject({
+      type: "result",
+      commit: { sha: sha2, outcome: "succeeded" },
+    })
+  })
+
+  it("prevents cross-week quota double-counting, preserves no_ci status after TTL, and prunes expired DO keys in 128-key batches", async () => {
+    // 1. Sunday 23:55 UTC quota delay waking Monday 00:05 UTC.
+    const sun2355 = Date.parse("2026-12-06T23:55:00Z")
+    const { user, signIn, store: userStore } = userFixture()
+    await signIn()
+    // Seed 300 expired access:repo:* entries to verify 128-key chunked batch deletion on rollover/write.
+    for (let i = 0; i < 300; i++) {
+      await userStore.put(`access:repo:old/repo-${i}`, {
+        allowed: true,
+        at: sun2355 - 2 * 86_400_000,
+        version: "stale",
+      })
+    }
+    expect(await user.recordWaitCompleted([run({ run_id: 1 })], sun2355)).toBe(0)
+
+    let currentClock = sun2355
+    const store = new Memory()
+    const sockets: Socket[] = []
+    const host: OwnerHost = {
+      sockets: (t) => sockets.filter((s) => !t || s.tag === t),
+      upgrade: (t, w) => {
+        const s = new Socket(t)
+        s.serializeAttachment(w)
+        sockets.push(s)
+        return { socket: s, response: new Response(null, { status: 200 }) }
+      },
+    }
+    const ownerCore = () =>
+      new OwnerCore(
+        store,
+        host,
+        {
+          installation: async () => 55,
+          canAccessRepo: async () => true,
+          hasToken: async () => true,
+          userToken: async () => "ghu_mock",
+          recordWaitCompleted: (_id, runs, now) => user.recordWaitCompleted(runs, now),
+          takeNotice: (_id, now) => user.takeNotice(now),
+          createToken: async () => null,
+        },
+        () => currentClock,
+      )
+
+    const secondRun = run({ run_id: 2, updated_at: seconds(sun2355) })
+    await ownerCore().workflow("sun-run", secondRun, 55, false)
+    await ownerCore().wait(identity, { ...options, since: seconds(sun2355) }, sun2355)
+    currentClock += 30_000 // Sun 23:55:30 -> settles, enters 10m quota delay until Mon 00:05:00
+    await ownerCore().alarm()
+    expect(sockets[0]?.messages).toHaveLength(1)
+
+    currentClock = Date.parse("2026-12-07T00:05:00Z") // Mon 00:05:00 UTC (new week!)
+    await ownerCore().alarm()
+    expect(sockets[0]?.messages[1]).toMatchObject({
+      type: "result",
+      commit: {
+        outcome: "succeeded",
+        notice: expect.stringContaining("passed 1 completed runs"),
+      },
+    })
+    // New week quota must still be 0 (not double-counted!).
+    expect((await user.usage(currentClock)).count).toBe(0)
+
+    // Trigger weekly rollover / access write and verify all 300 stale access:repo:* keys were batch-pruned.
+    expect(await user.canAccessRepo(repo, currentClock)).toBe(true)
+    expect((await userStore.list({ prefix: "access:repo:" })).size).toBe(1)
+
+    // 2. status preserves no_ci after 10-minute noCiUntil expires, and prune reclaims all prefixes & clears alarm.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: URL) => {
+        if (url.pathname.endsWith("/actions/workflows")) {
+          return Response.json({ workflows: [{ state: "disabled_manually" }] })
+        }
+        if (url.pathname.endsWith("/actions/runs")) {
+          return Response.json({ workflow_runs: [] })
+        }
+        return Response.json({ private: false })
+      }),
+    )
+    const pollOwner = fixture({ installation: async () => null })
+    await pollOwner.core.wait(identity, options, start)
+    expect(pollOwner.sockets[0]?.messages[0]).toMatchObject({ commit: { outcome: "no_ci" } })
+    pollOwner.advance(15 * 60_000) // Past 10-minute noCiUntil
+    expect((await pollOwner.core.status(12, repo, sha))[0]?.outcome).toBe("no_ci")
+
+    await pollOwner.core.changeInstallation(77, "deleted", [])
+    pollOwner.advance(31 * 86_400_000)
+    await pollOwner.core.alarm()
+    for (const prefix of ["run:", "commit:", "seen:", "workflows:", "repo:", "installation:"]) {
+      expect((await pollOwner.store.list({ prefix })).size).toBe(0)
+    }
+    expect(pollOwner.store.alarm).toBeNull()
+  })
+
+  it("rejects oversized request bodies with HTTP 413 and caps pending CLI device logins per IP", async () => {
+    const publicUrl = "https://lookout.test"
+    const owners = namespace((ctx) => new Owner(ctx, env))
+    vi.stubGlobal(
+      "WebSocketRequestResponsePair",
+      class {
+        constructor(
+          public request: string,
+          public response: string,
+        ) {}
+      },
+    )
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+    const env = {
+      OWNERS: owners,
+      WEBHOOK_SECRET: "secret",
+      PUBLIC_URL: publicUrl,
+    } as unknown as Env
+
+    // Streamed >8 KiB body without Content-Length header returns 413.
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(5000).fill(97))
+        controller.enqueue(new Uint8Array(5000).fill(97))
+        controller.close()
+      },
+    })
+    const oversized = await worker.fetch(
+      new Request(`${publicUrl}/api/cli/login/start`, {
+        method: "POST",
+        body: stream,
+        // @ts-expect-error Node/undici duplex option for ReadableStream request bodies
+        duplex: "half",
+      }),
+      env,
+    )
+    expect(oversized.status).toBe(413)
+
+    // Per-IP cap: 10 pending codes from IP 1 succeed, 11th returns 429, while IP 2 still succeeds!
+    for (let i = 0; i < 10; i++) {
+      const res = await worker.fetch(
+        new Request(`${publicUrl}/api/cli/login/start`, {
+          method: "POST",
+          headers: { "CF-Connecting-IP": "198.51.100.1" },
+          body: JSON.stringify({ label: `Host ${i}` }),
+        }),
+        env,
+      )
+      expect(res.status).toBe(200)
+    }
+    const eleventh = await worker.fetch(
+      new Request(`${publicUrl}/api/cli/login/start`, {
+        method: "POST",
+        headers: { "CF-Connecting-IP": "198.51.100.1" },
+        body: JSON.stringify({ label: "Host 10" }),
+      }),
+      env,
+    )
+    expect(eleventh.status).toBe(429)
+
+    const otherIp = await worker.fetch(
+      new Request(`${publicUrl}/api/cli/login/start`, {
+        method: "POST",
+        headers: { "CF-Connecting-IP": "198.51.100.2" },
+        body: JSON.stringify({ label: "Other user" }),
+      }),
+      env,
+    )
+    expect(otherIp.status).toBe(200)
   })
 })

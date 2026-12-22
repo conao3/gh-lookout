@@ -4,7 +4,7 @@ import favicon from "./assets/favicon.ico"
 import { SCRIPT, STYLE, avatar, avatarPath, scriptPath, stylePath } from "./assets.ts"
 import appleTouchIcon from "./assets/apple-touch-icon.png"
 import ogIndex from "./assets/og-index.png"
-import { SponsorsCore, type Store, type TransactionalStore } from "./core.ts"
+import { DELETE_BATCH_SIZE, SponsorsCore, type Store, type TransactionalStore } from "./core.ts"
 import {
   appJwt,
   asGitHubError,
@@ -30,6 +30,7 @@ import {
   WorkflowEvent,
   parseJson,
   runRecord,
+  tokenHash,
   validRepo,
   verify,
   waitQuery,
@@ -78,11 +79,75 @@ export interface Env {
   SESSION_SECRET: string
 }
 
+const SMALL_BODY_LIMIT = 8 * 1024
+const WEBHOOK_BODY_LIMIT = 25 * 1024 * 1024
+
+export async function readBodyBytesWithLimit(
+  request: Request,
+  maxBytes: number,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const declared = request.headers.get("Content-Length")
+  if (declared !== null) {
+    const length = Number(declared)
+    if (!Number.isFinite(length) || length < 0) {
+      throw new RequestError(400, "Invalid Content-Length header")
+    }
+    if (length > maxBytes) {
+      throw new RequestError(413, "Request body too large")
+    }
+  }
+  if (!request.body) return new Uint8Array(new ArrayBuffer(0))
+  const reader = request.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.byteLength
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {})
+      throw new RequestError(413, "Request body too large")
+    }
+    chunks.push(value)
+  }
+  const merged = new Uint8Array(new ArrayBuffer(total))
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return merged
+}
+
+export async function readBodyWithLimit(request: Request, maxBytes: number): Promise<string> {
+  return new TextDecoder().decode(await readBodyBytesWithLimit(request, maxBytes))
+}
+
+async function readFormDataWithLimit(request: Request, maxBytes = SMALL_BODY_LIMIT) {
+  const bytes = await readBodyBytesWithLimit(request, maxBytes)
+  try {
+    return await new Request(request.url, {
+      method: "POST",
+      headers: request.headers,
+      body: bytes,
+    }).formData()
+  } catch {
+    throw new RequestError(400, "Expected form data")
+  }
+}
+
 function store(storage: DurableObjectTransaction | DurableObjectStorage): Store {
   return {
     get: (key) => storage.get(key),
     put: (key, value) => storage.put(key, value),
-    delete: (key) => storage.delete(key),
+    delete: async (key) => {
+      if (!Array.isArray(key)) return storage.delete(key)
+      let removed = 0
+      for (let i = 0; i < key.length; i += DELETE_BATCH_SIZE) {
+        removed += await storage.delete(key.slice(i, i + DELETE_BATCH_SIZE))
+      }
+      return removed
+    },
     list: (options) => storage.list(options),
     getAlarm: () => storage.getAlarm(),
     setAlarm: (at) => storage.setAlarm(at),
@@ -287,8 +352,8 @@ export class Owner extends DurableObject<Env> {
   changeInstallation(...args: Parameters<OwnerCore["changeInstallation"]>) {
     return this.core.changeInstallation(...args)
   }
-  startDevice(label: string) {
-    return this.core.startDevice(label)
+  startDevice(label: string, ipHash?: string) {
+    return this.core.startDevice(label, ipHash)
   }
   deviceInfo(code: string) {
     return this.core.deviceInfo(code)
@@ -338,7 +403,7 @@ const ownerName = (repo: string) => repo.split("/")[0] ?? ""
 const deviceOwner = (env: Env) => owner(env, "__cli_auth")
 
 async function githubWebhook(request: Request, env: Env) {
-  const body = await request.text()
+  const body = await readBodyWithLimit(request, WEBHOOK_BODY_LIMIT)
   if (
     !(await verify(
       env.GITHUB_WEBHOOK_SECRET ?? env.WEBHOOK_SECRET,
@@ -386,7 +451,7 @@ async function githubWebhook(request: Request, env: Env) {
 }
 
 async function sponsorsWebhook(request: Request, env: Env) {
-  const body = await request.text()
+  const body = await readBodyWithLimit(request, WEBHOOK_BODY_LIMIT)
   if (
     !(await verify(env.SPONSORS_WEBHOOK_SECRET, body, request.headers.get("X-Hub-Signature-256")))
   ) {
@@ -489,11 +554,13 @@ async function callback(request: Request, env: Env, url: URL) {
 }
 
 async function deviceApi(request: Request, env: Env, path: string) {
-  const body = parseJson(await request.text())
+  const body = parseJson(await readBodyWithLimit(request, SMALL_BODY_LIMIT))
   if (path.endsWith("/start")) {
     const input = z.object({ label: Label.optional() }).safeParse(body ?? {})
     if (!input.success) throw new RequestError(400, "Enter a device label of up to 80 characters")
-    const device = await deviceOwner(env).startDevice(input.data.label ?? "CLI")
+    const ip = request.headers.get("CF-Connecting-IP")?.trim() || "local"
+    const ipHash = (await tokenHash(`cli_ip:${ip}`)).slice(0, 32)
+    const device = await deviceOwner(env).startDevice(input.data.label ?? "CLI", ipHash)
     if (!device) throw new RequestError(429, "Too many sign-in requests. Try again shortly")
     return json({ ...device, verification_uri: new URL("/cli/verify", env.PUBLIC_URL).toString() })
   }
@@ -509,7 +576,7 @@ function verifySignIn(code: string) {
 async function verifyCli(request: Request, env: Env, url: URL, session: Session | null) {
   const value =
     request.method === "POST"
-      ? (await request.formData()).get("code")
+      ? (await readFormDataWithLimit(request)).get("code")
       : url.searchParams.get("code")
   const code = typeof value === "string" ? value.trim().toUpperCase() : ""
   if (!session) return verifySignIn(code)
@@ -546,22 +613,24 @@ async function verifyCli(request: Request, env: Env, url: URL, session: Session 
 async function accountAction(request: Request, env: Env, session: Session, path: string) {
   const account = user(env, session.userId)
   if (path === "/account/disconnect") {
+    await readBodyBytesWithLimit(request, SMALL_BODY_LIMIT)
     await account.disconnect()
     return redirect("/", [clearCookie])
   }
   if (path === "/account/tokens/revoke-all") {
+    await readBodyBytesWithLimit(request, SMALL_BODY_LIMIT)
     await account.revokeAllTokens()
     return redirect("/account")
   }
   if (path === "/account/tokens/revoke") {
-    const id = (await request.formData()).get("id")
+    const id = (await readFormDataWithLimit(request)).get("id")
     if (typeof id !== "string" || !TokenId.test(id))
       throw new RequestError(400, "Invalid CLI token ID")
     await account.revokeToken(id)
     return redirect("/account")
   }
   if (path === "/account/tokens/create") {
-    const label = Label.safeParse((await request.formData()).get("label"))
+    const label = Label.safeParse((await readFormDataWithLimit(request)).get("label"))
     if (!label.success) throw new RequestError(400, "Enter a token label of up to 80 characters")
     const result = await account.createToken(label.data)
     if (!result)

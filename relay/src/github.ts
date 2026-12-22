@@ -1,5 +1,12 @@
 import * as z from "zod"
-import { type Account, AccountSchema, GitHubRun, RequestError, runRecord } from "./lib.ts"
+import {
+  type Account,
+  type RunRecord,
+  AccountSchema,
+  GitHubRun,
+  RequestError,
+  runRecord,
+} from "./lib.ts"
 
 const encoder = new TextEncoder()
 
@@ -43,18 +50,47 @@ const headers = (token: string) => ({
   "User-Agent": "gh-lookout-relay",
 })
 
-export async function installationToken(jwt: string, account: string): Promise<string> {
-  const found = await fetch(`https://api.github.com/users/${account}/installation`, {
-    headers: headers(jwt),
-  })
+const installationTokenCache = new Map<string, { token: string; expiresAt: number }>()
+const INSTALLATION_TOKEN_MARGIN_MS = 5 * 60_000
+
+export function clearGitHubCaches(): void {
+  installationTokenCache.clear()
+}
+
+export async function installationToken(
+  jwt: string,
+  account: string,
+  now = Date.now(),
+): Promise<string> {
+  const cacheKey = account.toLowerCase()
+  const cached = installationTokenCache.get(cacheKey)
+  if (cached && cached.expiresAt - INSTALLATION_TOKEN_MARGIN_MS > now) {
+    return cached.token
+  }
+  const found = await fetch(
+    `https://api.github.com/users/${encodeURIComponent(account)}/installation`,
+    {
+      headers: headers(jwt),
+      redirect: "manual",
+      signal: AbortSignal.timeout(10_000),
+    },
+  )
   if (!found.ok) throw new Error(`no installation on ${account}: ${found.status}`)
   const { id } = z.object({ id: z.number() }).parse(await found.json())
   const created = await fetch(`https://api.github.com/app/installations/${id}/access_tokens`, {
     method: "POST",
     headers: headers(jwt),
+    redirect: "manual",
+    signal: AbortSignal.timeout(10_000),
   })
   if (!created.ok) throw new Error(`no installation token: ${created.status}`)
-  return z.object({ token: z.string() }).parse(await created.json()).token
+  const parsed = z
+    .object({ token: z.string(), expires_at: z.string().optional() })
+    .parse(await created.json())
+  const parsedExpiry = parsed.expires_at ? Date.parse(parsed.expires_at) : NaN
+  const expiresAt = Number.isFinite(parsedExpiry) ? parsedExpiry : now + 3600_000
+  installationTokenCache.set(cacheKey, { token: parsed.token, expiresAt })
+  return parsed.token
 }
 
 export const NOT_FOUND_OR_PRIVATE_MESSAGE = "Repository not found or you do not have read access"
@@ -238,6 +274,7 @@ export async function refreshUserToken(
 
 const API = "https://api.github.com"
 const PAGE_SIZE = 100
+const MAX_PAGES = 20
 const InstallationList = z.object({
   total_count: z.number().optional(),
   installations: z.array(
@@ -265,14 +302,28 @@ async function userApi(path: string, token: string, now = Date.now()): Promise<R
   return response
 }
 
-function nextPage(response: Response, page: number, totalCount: number): number | null {
+export function nextPage(
+  response: Response,
+  page: number,
+  totalCount: number,
+  itemCount = PAGE_SIZE,
+  maxPages = MAX_PAGES,
+): number | null {
+  if (page >= maxPages) return null
   const link = response.headers.get("Link")
-  if (link === null) return page * PAGE_SIZE < totalCount ? page + 1 : null
+  if (link === null) {
+    return itemCount >= PAGE_SIZE && page * PAGE_SIZE < totalCount ? page + 1 : null
+  }
   const next = /<([^>]+)>\s*;\s*rel="next"/.exec(link)?.[1]
   if (!next) return null
-  const number = Number(new URL(next).searchParams.get("page"))
+  let number: number
+  try {
+    number = Number(new URL(next).searchParams.get("page"))
+  } catch {
+    throw new GitHubError("transient", 200)
+  }
   if (!Number.isSafeInteger(number) || number <= page) throw new GitHubError("transient", 200)
-  return number
+  return number > maxPages ? null : number
 }
 
 export async function getUser(token: string): Promise<Account> {
@@ -292,7 +343,7 @@ export async function listUserInstallations(token: string): Promise<StoredInstal
       if (account)
         installations.push({ id, account, allRepositories: repository_selection === "all" })
     }
-    page = nextPage(response, page, result.total_count ?? 0)
+    page = nextPage(response, page, result.total_count ?? 0, result.installations.length)
   }
   return installations
 }
@@ -355,19 +406,32 @@ export async function resolveSha(
 }
 
 export async function workflowRuns(repo: string, sha: string, token: string, etag?: string) {
-  const response = await githubFetch(
-    `/repos/${repo}/actions/runs?head_sha=${sha}&per_page=100`,
-    token,
-    etag ? { "If-None-Match": etag } : {},
-  )
-  if (response.status === 304) return null
-  if (!response.ok) throw responseError(response, Date.now())
-  const data = z.object({ workflow_runs: z.array(GitHubRun) }).parse(await response.json())
+  const runs: RunRecord[] = []
+  let firstEtag: string | undefined
+  let page: number | null = 1
+  while (page !== null) {
+    const response = await githubFetch(
+      `/repos/${repo}/actions/runs?head_sha=${sha}&per_page=${PAGE_SIZE}${page === 1 ? "" : `&page=${page}`}`,
+      token,
+      page === 1 && etag ? { "If-None-Match": etag } : {},
+    )
+    if (page === 1 && response.status === 304) return null
+    if (!response.ok) throw responseError(response, Date.now())
+    if (page === 1) firstEtag = response.headers.get("ETag") ?? undefined
+    const data = z
+      .object({
+        total_count: z.number().optional(),
+        workflow_runs: z.array(GitHubRun),
+      })
+      .parse(await response.json())
+    for (const run of data.workflow_runs) {
+      if (run.head_sha.toLowerCase() === sha) runs.push(runRecord(repo, run))
+    }
+    page = nextPage(response, page, data.total_count ?? 0, data.workflow_runs.length)
+  }
   return {
-    etag: response.headers.get("ETag") ?? undefined,
-    runs: data.workflow_runs
-      .filter((run) => run.head_sha.toLowerCase() === sha)
-      .map((run) => runRecord(repo, run)),
+    etag: firstEtag,
+    runs,
   }
 }
 
@@ -375,7 +439,7 @@ export async function hasActiveWorkflows(repo: string, token: string): Promise<b
   let page: number | null = 1
   while (page !== null) {
     const response = await userApi(
-      `/repos/${repo}/actions/workflows?per_page=100${page === 1 ? "" : `&page=${page}`}`,
+      `/repos/${repo}/actions/workflows?per_page=${PAGE_SIZE}${page === 1 ? "" : `&page=${page}`}`,
       token,
     )
     const data = z
@@ -385,7 +449,7 @@ export async function hasActiveWorkflows(repo: string, token: string): Promise<b
       })
       .parse(await response.json())
     if (data.workflows.some((workflow) => workflow.state === "active")) return true
-    page = nextPage(response, page, data.total_count ?? 0)
+    page = nextPage(response, page, data.total_count ?? 0, data.workflows.length)
   }
   return false
 }

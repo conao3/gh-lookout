@@ -8,7 +8,7 @@ import {
   tokenHash,
   weekOf,
 } from "./lib.ts"
-import type { Store, TransactionalStore } from "./core.ts"
+import { deleteKeys, type Store, type TransactionalStore } from "./core.ts"
 
 interface OAuth extends OAuthTokens {
   version: string
@@ -48,7 +48,24 @@ interface UserServices {
 }
 
 async function clearPrefix(store: Store, prefix: string) {
-  for (const key of (await store.list({ prefix })).keys()) await store.delete(key)
+  await deleteKeys(store, [...(await store.list({ prefix })).keys()])
+}
+
+async function pruneExpiredAccess(store: Store, version: string | undefined, now: number) {
+  const entries = await store.list<{ at: number; allowed: boolean; version: string }>({
+    prefix: "access:repo:",
+  })
+  const expired: string[] = []
+  for (const [key, entry] of entries) {
+    if (
+      !version ||
+      entry.version !== version ||
+      now - entry.at >= (entry.allowed ? DAY : 600_000)
+    ) {
+      expired.push(key)
+    }
+  }
+  await deleteKeys(store, expired)
 }
 
 export class UserCore {
@@ -237,6 +254,7 @@ export class UserCore {
         const current = await store.get<OAuth>("oauth")
         if (!current) return false
         if (current.version !== oauth.version) return null
+        await pruneExpiredAccess(store, oauth.version, now)
         await store.put(key, { allowed, at: now, version: oauth.version })
         return allowed
       })
@@ -285,9 +303,30 @@ export class UserCore {
     const week = weekOf(now)
     const completed = runs.filter((run) => run.status === "completed")
     const overQuota = await this.store.transaction(async (store) => {
-      const previous = await store.get<{ week: string; count: number; noticed: boolean }>("usage")
-      const usage = previous?.week === week ? previous : { week, count: 0, noticed: false }
-      if (previous && previous.week !== week) await clearPrefix(store, "completed:")
+      const previous = await store.get<{
+        week: string
+        count: number
+        noticed: boolean
+        carryNoticeWeek?: string
+      }>("usage")
+      const carryNoticeWeek =
+        previous &&
+        previous.week !== week &&
+        !previous.noticed &&
+        previous.count > this.settings.free
+          ? previous.week
+          : previous?.week === week
+            ? previous.carryNoticeWeek
+            : undefined
+      const usage =
+        previous?.week === week
+          ? previous
+          : { week, count: 0, noticed: false, ...(carryNoticeWeek ? { carryNoticeWeek } : {}) }
+      if (previous && previous.week !== week) {
+        await clearPrefix(store, "completed:")
+        const oauth = await store.get<OAuth>("oauth")
+        await pruneExpiredAccess(store, oauth?.version, now)
+      }
       let delayed = false
       for (const run of completed) {
         const key = `completed:${run.repo.toLowerCase()}:${run.run_id}:${run.run_attempt}`
@@ -307,11 +346,26 @@ export class UserCore {
   }
 
   async takeNotice(now: number): Promise<string | null> {
+    const message = `Your account passed ${this.settings.free} completed runs this week. Results are delayed by ${Math.round(this.settings.delaySeconds / 60)} minutes. Sponsor https://github.com/sponsors/${this.settings.maintainer} to remove the delay.`
     return this.store.transaction(async (store) => {
-      const usage = await store.get<{ week: string; count: number; noticed: boolean }>("usage")
-      if (!usage || usage.week !== weekOf(now) || usage.noticed) return null
-      await store.put("usage", { ...usage, noticed: true })
-      return `Your account passed ${this.settings.free} completed runs this week. Results are delayed by ${Math.round(this.settings.delaySeconds / 60)} minutes. Sponsor https://github.com/sponsors/${this.settings.maintainer} to remove the delay.`
+      const usage = await store.get<{
+        week: string
+        count: number
+        noticed: boolean
+        carryNoticeWeek?: string
+      }>("usage")
+      if (!usage) return null
+      const targetWeek = weekOf(now)
+      if (usage.week === targetWeek && !usage.noticed) {
+        await store.put("usage", { ...usage, noticed: true })
+        return message
+      }
+      if (usage.carryNoticeWeek === targetWeek) {
+        const { carryNoticeWeek: _, ...rest } = usage
+        await store.put("usage", rest)
+        return message
+      }
+      return null
     })
   }
 

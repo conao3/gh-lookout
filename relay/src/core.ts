@@ -3,11 +3,24 @@ import type { Account } from "./lib.ts"
 export interface Store {
   get<T>(key: string): Promise<T | undefined>
   put(key: string, value: unknown): Promise<void>
-  delete(key: string): Promise<boolean>
+  delete(key: string | string[]): Promise<boolean | number>
   list<T>(options: { prefix: string; limit?: number }): Promise<Map<string, T>>
   getAlarm(): Promise<number | null>
   setAlarm(at: number): Promise<void>
   deleteAlarm(): Promise<void>
+}
+
+export const DELETE_BATCH_SIZE = 128
+
+export async function deleteKeys(store: Store, keys: readonly string[]): Promise<void> {
+  for (let i = 0; i < keys.length; i += DELETE_BATCH_SIZE) {
+    const chunk = keys.slice(i, i + DELETE_BATCH_SIZE)
+    if (chunk.length === 1 && chunk[0] !== undefined) {
+      await store.delete(chunk[0])
+    } else if (chunk.length > 1) {
+      await store.delete(chunk)
+    }
+  }
 }
 
 export interface TransactionalStore extends Store {
