@@ -34,10 +34,24 @@ impl Config {
         }
     }
 
+    pub fn load_for_login() -> Result<Self> {
+        let path = path()?;
+        match fs::read_to_string(&path) {
+            Ok(text) => Ok(toml::from_str(&text).unwrap_or_default()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
     pub fn url(&self, explicit: Option<String>) -> Result<Url> {
         let value = explicit
-            .or_else(|| env::var("GH_LOOKOUT_URL").ok())
-            .or_else(|| self.url.clone());
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                env::var("GH_LOOKOUT_URL")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+            })
+            .or_else(|| self.url.clone().filter(|value| !value.trim().is_empty()));
         let url =
             Url::parse(value.as_deref().unwrap_or(DEFAULT_URL)).context("invalid Lookout URL")?;
         ensure!(
@@ -53,6 +67,7 @@ impl Config {
     pub fn token(self) -> Result<String> {
         env::var("GH_LOOKOUT_TOKEN")
             .ok()
+            .filter(|token| !token.is_empty())
             .or(self.token)
             .filter(|token| !token.is_empty())
             .context("run `gh lookout login` or set GH_LOOKOUT_TOKEN")
@@ -75,6 +90,8 @@ impl Config {
                 .set_permissions(fs::Permissions::from_mode(0o600))?;
         }
         file.write_all(toml::to_string(&self)?.as_bytes())?;
+        file.flush()?;
+        file.as_file().sync_all()?;
         file.persist(path)?;
         Ok(())
     }

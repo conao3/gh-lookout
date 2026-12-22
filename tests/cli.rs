@@ -301,7 +301,7 @@ fn wait_reconnects_with_the_same_since_and_remaining_timeout() {
     let (listener, url) = listen();
     let server = thread::spawn(move || {
         let mut queries = vec![];
-        for attempt in 0..4 {
+        for attempt in 0..5 {
             let (stream, _) = listener.accept().unwrap();
             let mut socket = accept_hdr(stream, |request: &Request, response: Response| {
                 let url = Url::parse(&format!("http://localhost{}", request.uri())).unwrap();
@@ -314,10 +314,11 @@ fn wait_reconnects_with_the_same_since_and_remaining_timeout() {
             })
             .unwrap();
             match attempt {
-                0 => {
-                    // Disconnect before sending `waiting`: reconnect should still omit `since`.
+                0 | 1 => {
+                    // Disconnect before sending `waiting`: backoff doubles (1s -> 2s) and `since` stays omitted.
                 }
-                1 | 2 => {
+                2 | 3 => {
+                    // Receiving `waiting` records server `since` and resets backoff to 1s.
                     socket
                         .send(Message::Text(
                             r#"{"type":"waiting","since":1796040000}"#.into(),
@@ -332,20 +333,24 @@ fn wait_reconnects_with_the_same_since_and_remaining_timeout() {
         }
         assert!(!queries[0].contains_key("since"));
         assert!(!queries[1].contains_key("since"));
-        assert_eq!(
-            queries[2].get("since").map(String::as_str),
-            Some("1796040000")
-        );
+        assert!(!queries[2].contains_key("since"));
         assert_eq!(
             queries[3].get("since").map(String::as_str),
             Some("1796040000")
         );
+        assert_eq!(
+            queries[4].get("since").map(String::as_str),
+            Some("1796040000")
+        );
         let remaining = |attempt: usize| queries[attempt]["timeout"].parse::<u64>().unwrap();
-        assert!(remaining(1) > remaining(2));
-        assert!(remaining(2) >= remaining(3) + 2);
+        assert!(remaining(0) > remaining(1));
+        assert!(remaining(1) >= remaining(2) + 2);
+        assert!(remaining(2) > remaining(3));
+        assert!(remaining(3) > remaining(4));
+        assert!(remaining(2) - remaining(3) <= 2);
     });
     let output = authenticated(dir.path(), &url)
-        .args(["wait", REPO, SHA, "--timeout", "20"])
+        .args(["wait", REPO, SHA, "--timeout", "25"])
         .output()
         .unwrap();
     server.join().unwrap();
@@ -492,4 +497,360 @@ fn wait_requires_an_explicit_pair_or_a_github_checkout() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(4));
+}
+
+#[test]
+fn device_login_displays_complete_uri_and_recovers_from_transient_poll_errors() {
+    let dir = TempDir::new().unwrap();
+    let (listener, url) = listen();
+    let uri = format!("{url}/cli/verify");
+    let complete = format!("{url}/cli/verify?code=5678-EF90");
+    let expected_complete = complete.clone();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let (line, _, _) = read_request(&mut stream);
+        assert!(line.starts_with("POST /api/cli/login/start "));
+        reply(
+            &mut stream,
+            "200 OK",
+            json!({
+                "device_code": "dev2",
+                "user_code": "5678-EF90",
+                "verification_uri": uri,
+                "verification_uri_complete": complete,
+                "expires_in": 15,
+                "interval": 1,
+            }),
+        );
+        // 1st poll: 503 Service Unavailable
+        let (mut stream, _) = listener.accept().unwrap();
+        assert!(
+            read_request(&mut stream)
+                .0
+                .starts_with("POST /api/cli/login/poll ")
+        );
+        reply(
+            &mut stream,
+            "503 Service Unavailable",
+            json!({ "error": "temporary" }),
+        );
+        // 2nd poll: 429 Too Many Requests
+        let (mut stream, _) = listener.accept().unwrap();
+        assert!(
+            read_request(&mut stream)
+                .0
+                .starts_with("POST /api/cli/login/poll ")
+        );
+        write!(
+            stream,
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        // 3rd poll: Approved
+        let (mut stream, _) = listener.accept().unwrap();
+        assert!(
+            read_request(&mut stream)
+                .0
+                .starts_with("POST /api/cli/login/poll ")
+        );
+        reply(
+            &mut stream,
+            "200 OK",
+            json!({ "status": "approved", "token": TOKEN, "login": "octocat\u{1b}[31m" }),
+        );
+    });
+    let login = command(dir.path())
+        .args(["login", "--url", &url])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(login.status.success(), "{:?}", login);
+    let stderr = String::from_utf8(login.stderr).unwrap();
+    assert!(stderr.contains(&expected_complete), "stderr: {stderr}");
+    assert!(stderr.contains("5678-EF90"), "stderr: {stderr}");
+    assert!(
+        !stderr.chars().any(|c| c != '\n' && c.is_control()),
+        "stderr had control chars: {stderr:?}"
+    );
+}
+
+#[test]
+#[allow(clippy::result_large_err)]
+fn wait_tolerates_unknown_ws_messages_honors_retry_after_and_reconnects_on_ping_timeout() {
+    let dir = TempDir::new().unwrap();
+    let (listener, url) = listen();
+    let server = thread::spawn(move || {
+        // 1st attempt: 429 with Retry-After: 2
+        let (mut stream, _) = listener.accept().unwrap();
+        assert!(read_request(&mut stream).0.starts_with("GET /ws/wait?"));
+        let at_429 = std::time::Instant::now();
+        write!(
+            stream,
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\nContent-Length: 12\r\nConnection: close\r\n\r\nrate limited"
+        )
+        .unwrap();
+        drop(stream);
+
+        // 2nd attempt: verify >= 1.8s elapsed from Retry-After: 2, send unknown message + waiting, then ignore ping!
+        let (stream, _) = listener.accept().unwrap();
+        assert!(
+            at_429.elapsed() >= Duration::from_millis(1800),
+            "reconnected too early: {:?}",
+            at_429.elapsed()
+        );
+        let mut socket = accept_hdr(stream, |_req: &Request, resp: Response| Ok(resp)).unwrap();
+        socket
+            .send(Message::Text(r#"{"type":"progress","percent":50}"#.into()))
+            .unwrap();
+        socket
+            .send(Message::Text(
+                r#"{"type":"waiting","since":1796040000}"#.into(),
+            ))
+            .unwrap();
+        socket.send(Message::Ping(vec![1, 2, 3].into())).unwrap();
+        // Read frames until client sends two pings (or closes due to unanswered ping) without sending "pong".
+        let mut saw_pong_frame = false;
+        let mut saw_text_ping = false;
+        while let Ok(msg) = socket.read() {
+            match msg {
+                Message::Pong(payload) if payload.as_ref() == [1, 2, 3] => saw_pong_frame = true,
+                Message::Text(text) if text == "ping" => {
+                    saw_text_ping = true;
+                    // Intentionally do NOT reply "pong" so client detects dead peer on next cadence tick.
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        assert!(saw_pong_frame, "client did not flush Pong frame");
+        assert!(saw_text_ping, "client did not send application ping");
+
+        // 3rd attempt: client automatically reconnected after ping timeout!
+        let (stream, _) = listener.accept().unwrap();
+        let mut socket = accept_hdr(stream, |req: &Request, resp: Response| {
+            let parsed = Url::parse(&format!("http://localhost{}", req.uri())).unwrap();
+            let q: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+            assert_eq!(q.get("since").map(String::as_str), Some("1796040000"));
+            Ok(resp)
+        })
+        .unwrap();
+        socket.send(ws_result("succeeded")).unwrap();
+        let _ = socket.close(None);
+    });
+
+    let output = authenticated(dir.path(), &url)
+        .env("GH_LOOKOUT_PING_MS", "150")
+        .args(["wait", REPO, SHA, "--timeout", "15"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(output.status.success(), "{:?}", output);
+}
+
+#[test]
+#[allow(clippy::result_large_err)]
+fn sanitize_output_corrupt_config_recovery_single_sha_wait_diagnostics_and_timeout_runs() {
+    let dir = TempDir::new().unwrap();
+    // 1. Corrupt config.toml is recovered by `login --with-token` and empty stdin shows /account URL.
+    let cfg_path = dir.path().join("gh-lookout/config.toml");
+    std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    std::fs::write(&cfg_path, "corrupt = = [not valid toml").unwrap();
+
+    let (listener, url) = listen();
+    let empty_login = command(dir.path())
+        .args(["login", "--url", &url, "--with-token"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(empty_login.status.code(), Some(4));
+    assert!(
+        String::from_utf8_lossy(&empty_login.stderr).contains(&format!("{url}/account")),
+        "stderr: {}",
+        String::from_utf8_lossy(&empty_login.stderr)
+    );
+
+    let server = thread::spawn(move || {
+        // Login whoami succeeds, repairing corrupt config.toml.
+        let (mut stream, _) = listener.accept().unwrap();
+        assert!(
+            read_request(&mut stream)
+                .0
+                .starts_with("GET /api/cli/whoami ")
+        );
+        reply(
+            &mut stream,
+            "200 OK",
+            json!({ "login": "octocat", "user_id": 12 }),
+        );
+
+        // Empty `status` (with empty GH_LOOKOUT_URL="") falls back to saved URL.
+        let (mut stream, _) = listener.accept().unwrap();
+        assert!(read_request(&mut stream).0.starts_with("GET /api/status "));
+        reply(&mut stream, "200 OK", json!({ "commits": [] }));
+
+        // Control-character workflow name in `status` vs `status --json`.
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(read_request(&mut stream).0.starts_with("GET /api/status "));
+            reply(
+                &mut stream,
+                "200 OK",
+                json!({
+                    "commits": [{
+                        "repo": REPO,
+                        "sha": SHA,
+                        "outcome": "succeeded",
+                        "runs": [{
+                            "workflow": "CI\u{1b}[31m\r\nForged",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "html_url": "https://example.org/\u{1b}]52;c;evil\u{7}"
+                        }]
+                    }]
+                }),
+            );
+        }
+
+        // 403 App not installed diagnostic + 401 diagnostic.
+        let (mut stream, _) = listener.accept().unwrap();
+        assert!(read_request(&mut stream).0.starts_with("GET /ws/wait?"));
+        write!(
+            stream,
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 52\r\nConnection: close\r\n\r\nInstall the GitHub App to wait on a private repository"
+        )
+        .unwrap();
+        drop(stream);
+
+        let (mut stream, _) = listener.accept().unwrap();
+        assert!(read_request(&mut stream).0.starts_with("GET /api/status "));
+        write!(
+            stream,
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: 17\r\nConnection: close\r\n\r\nInvalid CLI token"
+        )
+        .unwrap();
+        drop(stream);
+
+        // Single-argument `wait <SHA>` in git@ssh.github.com checkout + timeout preserving `runs` via /api/status fallback!
+        let (stream, _) = listener.accept().unwrap();
+        let mut socket = accept_hdr(stream, |req: &Request, resp: Response| {
+            let parsed = Url::parse(&format!("http://localhost{}", req.uri())).unwrap();
+            let q: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+            assert_eq!(q.get("repo").map(String::as_str), Some(REPO));
+            assert_eq!(q.get("sha").map(String::as_str), Some("1234567"));
+            Ok(resp)
+        })
+        .unwrap();
+        socket
+            .send(Message::Text(
+                r#"{"type":"waiting","since":1796040000}"#.into(),
+            ))
+            .unwrap();
+        // Hold socket open past client's 1s + 2s grace without sending result, then serve /api/status fallback!
+        thread::sleep(Duration::from_millis(3200));
+        drop(socket);
+
+        let (mut stream, _) = listener.accept().unwrap();
+        let (line, _, _) = read_request(&mut stream);
+        assert!(line.starts_with("GET /api/status?repo=example%2Fproject&sha=1234567 "));
+        reply(
+            &mut stream,
+            "200 OK",
+            json!({
+                "commits": [{
+                    "repo": REPO,
+                    "sha": "1234567",
+                    "outcome": "pending",
+                    "updated_at": 1796040005,
+                    "runs": [{
+                        "workflow": "Build",
+                        "status": "in_progress",
+                        "conclusion": null,
+                        "html_url": "https://github.com/example/project/actions/runs/99"
+                    }]
+                }]
+            }),
+        );
+    });
+
+    let repaired = token_login(dir.path(), &url, TOKEN);
+    assert!(repaired.status.success(), "{:?}", repaired);
+    assert_config(dir.path(), &url);
+
+    // Empty GH_LOOKOUT_URL="" is ignored, and empty status outputs nothing on stdout + guidance on stderr.
+    let empty_status = command(dir.path())
+        .env("GH_LOOKOUT_URL", "")
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(empty_status.status.success());
+    assert!(empty_status.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&empty_status.stderr).contains("gh lookout wait"));
+
+    // Terminal output strips control characters while --json keeps raw string values.
+    let text_status = command(dir.path()).arg("status").output().unwrap();
+    let stdout_text = String::from_utf8(text_status.stdout).unwrap();
+    assert!(!stdout_text.contains('\u{1b}'));
+    assert!(!stdout_text.contains('\u{7}'));
+    assert!(!stdout_text.contains('\r'));
+    assert_eq!(
+        stdout_text.lines().count(),
+        2,
+        "forged newline was not sanitized: {stdout_text:?}"
+    );
+
+    let json_status = command(dir.path())
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    let json_parsed: Value = serde_json::from_slice(&json_status.stdout).unwrap();
+    assert_eq!(
+        json_parsed[0]["runs"][0]["workflow"],
+        "CI\u{1b}[31m\r\nForged"
+    );
+
+    // 403 App-missing diagnostic includes installation URL; 401 includes login / GH_LOOKOUT_TOKEN hint.
+    let app_missing = command(dir.path())
+        .args(["wait", REPO, SHA, "--timeout", "3"])
+        .output()
+        .unwrap();
+    assert_eq!(app_missing.status.code(), Some(4));
+    assert!(
+        String::from_utf8_lossy(&app_missing.stderr)
+            .contains("https://github.com/apps/gh-lookout/installations/new")
+    );
+
+    let unauthorized = command(dir.path())
+        .env("GH_LOOKOUT_TOKEN", "revoked")
+        .arg("status")
+        .output()
+        .unwrap();
+    assert_eq!(unauthorized.status.code(), Some(4));
+    let unauth_err = String::from_utf8_lossy(&unauthorized.stderr);
+    assert!(unauth_err.contains("gh lookout login") && unauth_err.contains("GH_LOOKOUT_TOKEN"));
+
+    // Single `<SHA>` argument inside a git@ssh.github.com checkout + timeout preserving `runs`.
+    let repo_dir = TempDir::new().unwrap();
+    git(repo_dir.path(), &["init", "--object-format=sha1"]);
+    git(
+        repo_dir.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "git@ssh.github.com:example/project.git",
+        ],
+    );
+    let timed_out = command(dir.path())
+        .current_dir(repo_dir.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["wait", "1234567", "--timeout", "1", "--json"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(timed_out.status.code(), Some(2));
+    let timed_out_json: Value = serde_json::from_slice(&timed_out.stdout).unwrap();
+    assert_eq!(timed_out_json["outcome"], "timeout");
+    assert_eq!(timed_out_json["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(timed_out_json["runs"][0]["workflow"], "Build");
 }
