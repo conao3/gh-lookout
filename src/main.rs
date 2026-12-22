@@ -4,7 +4,7 @@ mod git;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read};
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -262,9 +262,16 @@ async fn device_login(
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WaitMessage {
-    Waiting,
-    Result { commit: Value },
-    Error { message: String },
+    Waiting {
+        #[serde(default)]
+        since: Option<u64>,
+    },
+    Result {
+        commit: Value,
+    },
+    Error {
+        message: String,
+    },
 }
 
 async fn wait(url: Url, token: String, repo: &str, sha: &str, seconds: u64) -> Result<Value> {
@@ -274,10 +281,7 @@ async fn wait(url: Url, token: String, repo: &str, sha: &str, seconds: u64) -> R
         .map_err(|()| anyhow::anyhow!("invalid WebSocket URL"))?;
     let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))?;
     authorization.set_sensitive(true);
-    let since = SystemTime::now()
-        .duration_since(UNIX_EPOCH)?
-        .as_secs()
-        .to_string();
+    let mut since: Option<String> = None;
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let result = timeout_at(deadline, async {
         let cadence = Duration::from_secs(30);
@@ -287,11 +291,14 @@ async fn wait(url: Url, token: String, repo: &str, sha: &str, seconds: u64) -> R
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let remaining = (remaining.as_nanos().div_ceil(1_000_000_000)).max(1);
-            url.query_pairs_mut().clear()
-                .append_pair("repo", repo)
-                .append_pair("sha", sha)
-                .append_pair("since", &since)
-                .append_pair("timeout", &remaining.to_string());
+            {
+                let mut pairs = url.query_pairs_mut();
+                pairs.clear().append_pair("repo", repo).append_pair("sha", sha);
+                if let Some(since) = &since {
+                    pairs.append_pair("since", since);
+                }
+                pairs.append_pair("timeout", &remaining.to_string());
+            }
             let mut request = url.as_str().into_client_request()?;
             request.headers_mut().insert(AUTHORIZATION, authorization.clone());
             match timeout(Duration::from_secs(10), connect_async(request)).await {
@@ -315,7 +322,11 @@ async fn wait(url: Url, token: String, repo: &str, sha: &str, seconds: u64) -> R
                                 }
                                 Some(Ok(Message::Text(text))) => {
                                     match serde_json::from_str(&text).context("invalid Lookout WebSocket message")? {
-                                        WaitMessage::Waiting => {}
+                                        WaitMessage::Waiting { since: server_since } => {
+                                            if let Some(value) = server_since {
+                                                since = Some(value.to_string());
+                                            }
+                                        }
                                         WaitMessage::Result { commit } => return Ok(commit),
                                         WaitMessage::Error { message } => bail!("{message}"),
                                     }

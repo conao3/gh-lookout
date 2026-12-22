@@ -143,6 +143,7 @@ export const InstallationEvent = z.object({
 export interface RepoState {
   installed: boolean
   isPrivate?: boolean
+  visibilityAt?: number
   installationId?: number
   at: number
 }
@@ -164,20 +165,27 @@ export interface WaitQuery {
   since: number
 }
 
+export const MAX_WAIT_TIMEOUT = 7200
+
 export function waitQuery(params: URLSearchParams, now: number): WaitQuery | null {
   const repo = params.get("repo") ?? ""
   const sha = params.get("sha") ?? ""
   const timeout = params.get("timeout") ?? ""
-  const since = params.get("since") ?? String(seconds(now))
-  if (!validRepo(repo) || !SHA.test(sha) || !/^\d+$/.test(timeout) || !/^\d+$/.test(since))
+  const rawSince = params.get("since")
+  const nowSeconds = seconds(now)
+  if (!validRepo(repo) || !SHA.test(sha) || !/^\d+$/.test(timeout)) return null
+  if (rawSince !== null && (!/^\d+$/.test(rawSince) || !Number.isSafeInteger(Number(rawSince))))
     return null
-  if (Number(timeout) < 1 || Number(timeout) > 7200 || !Number.isSafeInteger(Number(since)))
-    return null
+  const timeoutSeconds = Number(timeout)
+  if (timeoutSeconds < 1 || timeoutSeconds > MAX_WAIT_TIMEOUT) return null
+  const minSince = Math.max(0, nowSeconds - MAX_WAIT_TIMEOUT)
+  const since =
+    rawSince === null ? nowSeconds : Math.max(minSince, Math.min(nowSeconds, Number(rawSince)))
   return {
     repo,
     sha: sha.toLowerCase(),
-    timeout: Number(timeout),
-    since: Math.min(seconds(now), Number(since)),
+    timeout: timeoutSeconds,
+    since,
   }
 }
 
@@ -185,6 +193,7 @@ export class RequestError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    readonly headers: Record<string, string> = {},
   ) {
     super(message)
   }

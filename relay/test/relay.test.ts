@@ -1,9 +1,17 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test"
-import worker, { type Env, Owner, User } from "../src/index.ts"
+import worker, { type Env, Owner, Sponsors, User } from "../src/index.ts"
 import { sessionCookie } from "../src/session.ts"
-import type { Store, TransactionalStore } from "../src/core.ts"
+import { SponsorsCore, type Store, type TransactionalStore } from "../src/core.ts"
+import {
+  GitHubError,
+  NOT_FOUND_OR_PRIVATE_MESSAGE,
+  isSponsoredBy,
+  repoAccess,
+  resolveSha,
+} from "../src/github.ts"
 import {
   type RunRecord,
+  MAX_WAIT_TIMEOUT,
   RequestError,
   seconds,
   sign,
@@ -176,7 +184,13 @@ describe("webhook waits", () => {
     const { core, sockets, store, services, wake, advance } = fixture()
     await core.wait(identity, { ...options, sha: sha.slice(0, 7) }, start)
     expect(sockets[0]?.messages).toEqual([
-      { type: "waiting", repo, sha: sha.slice(0, 7), mode: "webhook" },
+      {
+        type: "waiting",
+        repo,
+        sha: sha.slice(0, 7),
+        mode: "webhook",
+        since: seconds(start),
+      },
     ])
     expect(store.alarm).toBe(start + 120_000)
     await wake().workflow("delivery", run(), 55, false)
@@ -209,7 +223,8 @@ describe("webhook waits", () => {
       true,
     )
     await expect(core.wait({ ...identity, userId: 99 }, options, start)).rejects.toMatchObject({
-      status: 403,
+      status: 404,
+      message: NOT_FOUND_OR_PRIVATE_MESSAGE,
     })
     await core.wait(identity, options, start)
     expect(sockets[0]?.messages[0]).toMatchObject({
@@ -270,7 +285,10 @@ describe("webhook waits", () => {
     await core.workflow("new", latest, 55, false)
     expect((await core.status(12)).map((commit) => commit.sha)).toEqual([latest.head_sha, sha])
     expect(await core.status(12, repo, sha.slice(0, 7))).toMatchObject([{ sha }])
-    await expect(core.status(12, "Example/Secret")).rejects.toMatchObject({ status: 403 })
+    await expect(core.status(12, "Example/Secret")).rejects.toMatchObject({
+      status: 404,
+      message: NOT_FOUND_OR_PRIVATE_MESSAGE,
+    })
   })
 })
 
@@ -306,7 +324,9 @@ describe("public OSS waits", () => {
     ])
     expect(runs).toHaveBeenCalledTimes(1)
     expect(services.userToken).toHaveBeenCalledTimes(2)
-    expect(sockets[0]?.messages).toEqual([{ type: "waiting", repo, sha, mode: "poll" }])
+    expect(sockets[0]?.messages).toEqual([
+      { type: "waiting", repo, sha, mode: "poll", since: seconds(start) },
+    ])
     expect(store.alarm).toBe(start + 15_000)
     advance(15_000)
     await wake().alarm()
@@ -801,5 +821,242 @@ it("marks removed repositories uninstalled on installation_repositories webhooks
     installed: false,
     installationId: 55,
     isPrivate: true,
+  })
+})
+
+describe("batch 1 security and cache invariants", () => {
+  it("clamps since in waitQuery and avoids immediate no_ci when since=0 is sent", async () => {
+    expect(
+      waitQuery(new URLSearchParams({ repo, sha, timeout: "1800", since: "0" }), start),
+    ).toEqual({
+      repo,
+      sha,
+      timeout: 1800,
+      since: seconds(start) - MAX_WAIT_TIMEOUT,
+    })
+    expect(
+      waitQuery(
+        new URLSearchParams({ repo, sha, timeout: "1800", since: String(seconds(start) + 999) }),
+        start,
+      ),
+    ).toEqual({
+      repo,
+      sha,
+      timeout: 1800,
+      since: seconds(start),
+    })
+
+    const { core, sockets, store, advance } = fixture()
+    const clampedQuery = waitQuery(
+      new URLSearchParams({ repo, sha, timeout: "1800", since: "0" }),
+      start,
+    )
+    if (!clampedQuery) throw new Error("expected valid query")
+    await core.wait(identity, clampedQuery, start)
+    expect(sockets[0]?.messages).toEqual([
+      {
+        type: "waiting",
+        repo,
+        sha,
+        mode: "webhook",
+        since: seconds(start) - 90,
+      },
+    ])
+    expect(store.alarm).toBe(start + 30_000)
+    advance(30_000)
+    await core.alarm()
+    expect(sockets[0]?.messages[1]).toMatchObject({
+      type: "result",
+      commit: { outcome: "no_ci" },
+    })
+  })
+
+  it("distinguishes 403 rate limits from access denial, avoids negative cache pollution, and propagates transient errors", async () => {
+    const rateLimited = new Response(null, {
+      status: 403,
+      headers: { "X-RateLimit-Remaining": "0", "Retry-After": "45" },
+    })
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => rateLimited.clone()),
+    )
+    await expect(repoAccess(repo, "ghu_mock", start)).rejects.toMatchObject({
+      kind: "rate",
+      status: 403,
+      retryAfterAt: start + 45_000,
+    })
+    await expect(resolveSha(repo, sha.slice(0, 7), "ghu_mock", start)).rejects.toMatchObject({
+      kind: "rate",
+      status: 403,
+    })
+
+    const { user, store, signIn, services } = userFixture()
+    await signIn()
+    services.repoAccess.mockRejectedValueOnce(new GitHubError("rate", 403, start + 30_000))
+    await expect(user.canAccessRepo(repo, start)).rejects.toMatchObject({ kind: "rate" })
+    expect(await store.get(`access:repo:${repo.toLowerCase()}`)).toBeUndefined()
+
+    // Concurrent signIn updating oauth.version during repoAccess should still grant access.
+    services.repoAccess.mockImplementationOnce(async () => {
+      await signIn()
+      return { private: true }
+    })
+    expect(await user.canAccessRepo(repo, start)).toBe(true)
+
+    // 401 from repoAccess triggers token refresh instead of negative-caching false.
+    services.repoAccess
+      .mockRejectedValueOnce(new GitHubError("auth", 401))
+      .mockResolvedValueOnce({ private: true })
+    expect(await user.canAccessRepo("Example/Refreshed", start)).toBe(true)
+    expect(services.refreshToken).toHaveBeenCalledTimes(1)
+
+    // Transient failure in allowed() propagates on wait and closes with 1011 (not 1008 error) on wake.
+    let failAccess = false
+    const { core, sockets } = fixture({
+      canAccessRepo: async () => {
+        if (failAccess) throw new GitHubError("transient", 503)
+        return true
+      },
+    })
+    await core.workflow("init", run({ status: "in_progress", conclusion: null }), 55, true)
+    await core.wait(identity, options, start)
+    expect(sockets[0]?.messages).toHaveLength(1)
+    failAccess = true
+    await expect(core.wait(identity, options, start)).rejects.toMatchObject({
+      kind: "transient",
+      status: 503,
+    })
+    await core.workflow("done", run(), 55, true)
+    expect(sockets[0]?.code).toBe(1011)
+    expect(sockets[0]?.messages).toHaveLength(1)
+  })
+
+  it("caches publicRepo visibility for 10 minutes, expires isPrivate=false after 10 minutes, and eliminates private repo existence oracles", async () => {
+    const repoCheck = vi.fn(() => Response.json({ private: false }))
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: URL) => {
+        if (url.pathname.endsWith("/actions/runs")) return runResponse("in_progress", null)
+        return repoCheck()
+      }),
+    )
+    const { core, advance, wake } = fixture({
+      installation: async () => null,
+      canAccessRepo: async () => false,
+    })
+    await core.wait(identity, options, start)
+    advance(15_000)
+    await wake().alarm()
+    advance(30_000)
+    await wake().alarm()
+    expect(repoCheck).toHaveBeenCalledTimes(1)
+
+    // Once 10 minutes pass, public visibility must be re-verified; if privatized, unauthorized users are rejected.
+    const installed = fixture({ canAccessRepo: async (id) => id === 12 })
+    await installed.core.workflow("pub", run(), 55, false)
+    expect(await installed.core.status(99, repo)).toHaveLength(1)
+    installed.advance(600_000)
+    await expect(installed.core.status(99, repo)).rejects.toMatchObject({
+      status: 404,
+      message: NOT_FOUND_OR_PRIVATE_MESSAGE,
+    })
+    await expect(
+      installed.core.wait({ ...identity, userId: 99 }, options, start + 600_000),
+    ).rejects.toMatchObject({
+      status: 404,
+      message: NOT_FOUND_OR_PRIVATE_MESSAGE,
+    })
+
+    // Unauthorized wait and status return identical 404 responses whether installed, uninstalled, with commits, or empty.
+    await installed.core.workflow("sec", run({ repo: "Example/Secret" }), 55, true)
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(null, { status: 404 })),
+    )
+    const uninstalled = fixture({
+      installation: async () => null,
+      canAccessRepo: async () => false,
+    })
+    for (const action of [
+      () => installed.core.status(99, "Example/Secret"),
+      () => installed.core.status(99, "Example/Secret", sha.slice(0, 7)),
+      () => installed.core.status(99, "Example/Secret", "b".repeat(7)),
+      () => installed.core.status(99, "Example/EmptySecret"),
+      () =>
+        installed.core.wait(
+          { ...identity, userId: 99 },
+          { ...options, repo: "Example/Secret" },
+          start,
+        ),
+      () => uninstalled.core.status(99, "Example/UninstalledSecret"),
+      () =>
+        uninstalled.core.wait(
+          { ...identity, userId: 99 },
+          { ...options, repo: "Example/UninstalledSecret" },
+          start,
+        ),
+    ]) {
+      await expect(action()).rejects.toMatchObject({
+        status: 404,
+        message: NOT_FOUND_OR_PRIVATE_MESSAGE,
+      })
+    }
+  })
+
+  it("re-verifies sponsor records after 24 hours and does not cache GraphQL 200 error payloads as false", async () => {
+    const store = new Memory()
+    const check = vi.fn<() => Promise<boolean>>().mockResolvedValue(false)
+    const sponsors = new SponsorsCore(store, check)
+    const account = { id: 42, login: "sponsor" }
+
+    await sponsors.record(account, true, start)
+    expect(await sponsors.isSponsor(account, start + 1000)).toBe(true)
+    expect(check).not.toHaveBeenCalled()
+
+    // After 24h, GraphQL HTTP 200 with { errors: [...] } throws and preserves fallback instead of caching false.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json({ errors: [{ message: "API rate limit exceeded" }] })),
+    )
+    await expect(isSponsoredBy("token", "conao3", "sponsor")).rejects.toThrow()
+
+    check.mockRejectedValueOnce(new GitHubError("transient", 200))
+    expect(await sponsors.isSponsor(account, start + 24 * 3600_000)).toBe(true)
+    expect(await store.get("check:42")).toBeUndefined()
+
+    // Once GraphQL succeeds after 24h, the new status is cached.
+    check.mockResolvedValueOnce(false)
+    expect(await sponsors.isSponsor(account, start + 24 * 3600_000 + 1000)).toBe(false)
+    expect(await store.get("check:42")).toEqual({
+      value: false,
+      at: start + 24 * 3600_000 + 1000,
+    })
+
+    // Sponsors webhook ignores unknown actions while honoring explicit active/cancelled actions.
+    const sponsorsNs = namespace((ctx) => new Sponsors(ctx, env))
+    const secret = "sponsors-secret"
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+    const env = {
+      SPONSORS: sponsorsNs,
+      SPONSORS_WEBHOOK_SECRET: secret,
+      PUBLIC_URL: "https://lookout.test",
+    } as unknown as Env
+    const sendSponsor = async (action: string) => {
+      const body = JSON.stringify({ action, sponsorship: { sponsor: account } })
+      return worker.fetch(
+        new Request("https://lookout.test/sponsors", {
+          method: "POST",
+          body,
+          headers: { "X-Hub-Signature-256": await sign(secret, body) },
+        }),
+        env,
+      )
+    }
+    expect((await sendSponsor("created")).status).toBe(202)
+    expect(await sponsorsNs.get("global").isSponsor(account)).toBe(true)
+    expect((await sendSponsor("unknown_event")).status).toBe(202)
+    expect(await sponsorsNs.get("global").isSponsor(account)).toBe(true)
+    expect((await sendSponsor("cancelled")).status).toBe(202)
+    expect(await sponsorsNs.get("global").isSponsor(account)).toBe(false)
   })
 })

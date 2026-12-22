@@ -7,6 +7,7 @@ import ogIndex from "./assets/og-index.png"
 import { SponsorsCore, type Store, type TransactionalStore } from "./core.ts"
 import {
   appJwt,
+  asGitHubError,
   exchangeCode,
   getUser,
   installationToken,
@@ -103,8 +104,21 @@ function json(data: unknown, status = 200) {
 }
 
 function errorResponse(error: unknown) {
-  if (error instanceof RequestError)
-    return new Response(error.message, { status: error.status, headers: NO_STORE })
+  if (error instanceof RequestError) {
+    return new Response(error.message, {
+      status: error.status,
+      headers: { ...NO_STORE, ...error.headers },
+    })
+  }
+  const gh = asGitHubError(error)
+  if (gh?.kind === "rate") {
+    const retrySeconds =
+      gh.retryAfterAt === null ? 60 : Math.max(1, Math.ceil((gh.retryAfterAt - Date.now()) / 1000))
+    return new Response("GitHub API rate limit exceeded", {
+      status: 429,
+      headers: { ...NO_STORE, "Retry-After": String(retrySeconds) },
+    })
+  }
   console.error("Lookout request failed", error instanceof Error ? error.name : "unknown error")
   return new Response("Lookout could not complete the request", { status: 502, headers: NO_STORE })
 }
@@ -256,11 +270,13 @@ export class Owner extends DurableObject<Env> {
     id: number,
     repo?: string,
     sha?: string,
-  ): Promise<{ commits: CommitState[] } | { denied: true }> {
+  ): Promise<{ commits: CommitState[] } | { denied: true; status: number; message: string }> {
     try {
       return { commits: await this.core.status(id, repo, sha) }
     } catch (error) {
-      if (error instanceof RequestError && error.status === 403) return { denied: true }
+      if (error instanceof RequestError && (error.status === 403 || error.status === 404)) {
+        return { denied: true, status: error.status, message: error.message }
+      }
       throw error
     }
   }
@@ -295,6 +311,14 @@ export class Owner extends DurableObject<Env> {
   }
 }
 
+const SPONSOR_ACTIVE_ACTIONS = new Set([
+  "created",
+  "edited",
+  "tier_changed",
+  "pending_cancellation",
+  "pending_tier_change",
+])
+
 export class Sponsors extends DurableObject<Env> {
   private core = new SponsorsCore(store(this.ctx.storage), async (account) => {
     const jwt = await appJwt(this.env.APP_ID, this.env.APP_PRIVATE_KEY)
@@ -306,7 +330,7 @@ export class Sponsors extends DurableObject<Env> {
     return this.core.isSponsor(account, Date.now())
   }
   record(account: Account, active: boolean) {
-    return this.core.record(account, active)
+    return this.core.record(account, active, Date.now())
   }
 }
 
@@ -371,8 +395,14 @@ async function sponsorsWebhook(request: Request, env: Env) {
   const parsed = z
     .object({ action: z.string(), sponsorship: z.object({ sponsor: AccountSchema }) })
     .safeParse(parseJson(body))
-  if (parsed.success)
-    await sponsors(env).record(parsed.data.sponsorship.sponsor, parsed.data.action !== "cancelled")
+  if (parsed.success) {
+    const { action, sponsorship } = parsed.data
+    if (SPONSOR_ACTIVE_ACTIONS.has(action)) {
+      await sponsors(env).record(sponsorship.sponsor, true)
+    } else if (action === "cancelled") {
+      await sponsors(env).record(sponsorship.sponsor, false)
+    }
+  }
   return new Response(null, { status: 202 })
 }
 
@@ -390,8 +420,8 @@ async function statusApi(request: Request, env: Env, url: URL) {
   const results = await Promise.all(
     names.map((name) => owner(env, name).status(identity.userId, repo, sha)),
   )
-  if (results.some((result) => "denied" in result))
-    throw new RequestError(403, "You do not have read access to this repository")
+  const denied = results.find((result) => "denied" in result)
+  if (denied && "denied" in denied) throw new RequestError(denied.status, denied.message)
   return json({
     commits: results
       .flatMap((result) => ("commits" in result ? result.commits : []))

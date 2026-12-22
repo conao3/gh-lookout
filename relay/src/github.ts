@@ -57,6 +57,8 @@ export async function installationToken(jwt: string, account: string): Promise<s
   return z.object({ token: z.string() }).parse(await created.json()).token
 }
 
+export const NOT_FOUND_OR_PRIVATE_MESSAGE = "Repository not found or you do not have read access"
+
 export async function isSponsoredBy(
   token: string,
   maintainer: string,
@@ -70,12 +72,19 @@ export async function isSponsoredBy(
         "query($maintainer: String!, $login: String!) { user(login: $maintainer) { isSponsoredBy(accountLogin: $login) } }",
       variables: { maintainer, login },
     }),
+    redirect: "manual",
+    signal: AbortSignal.timeout(10_000),
   })
-  if (!response.ok) throw new Error(`GraphQL ${response.status}`)
+  if (!response.ok) throw responseError(response, Date.now())
+  const raw: unknown = await response.json()
+  if (typeof raw === "object" && raw !== null && "errors" in raw && raw.errors !== undefined) {
+    throw new GitHubError("transient", response.status)
+  }
   const result = z
     .object({ data: z.object({ user: z.object({ isSponsoredBy: z.boolean() }) }) })
-    .safeParse(await response.json())
-  return result.success && result.data.data.user.isSponsoredBy
+    .safeParse(raw)
+  if (!result.success) throw new GitHubError("transient", response.status)
+  return result.data.data.user.isSponsoredBy
 }
 
 async function sessionMac(secret: string, body: string): Promise<string> {
@@ -118,11 +127,29 @@ export class GitHubError extends Error {
     readonly status: number,
     readonly retryAfterAt: number | null = null,
   ) {
-    super(`GitHub returned HTTP ${status} (${kind})`)
+    super(
+      `GitHub returned HTTP ${status} (${kind})${retryAfterAt === null ? "" : ` [retry=${retryAfterAt}]`}`,
+    )
+    this.name = "GitHubError"
   }
 }
 
-function responseError(response: Response, now: number): GitHubError {
+export function asGitHubError(error: unknown): GitHubError | null {
+  if (error instanceof GitHubError) return error
+  if (!(error instanceof Error)) return null
+  const match = /^GitHub returned HTTP (\d+) \((auth|rate|transient)\)(?: \[retry=(\d+)\])?$/.exec(
+    error.message,
+  )
+  if (!match) return null
+  const status = Number(match[1])
+  // The capture group restricts kind to the three union literals.
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+  const kind = match[2] as "auth" | "rate" | "transient"
+  const retryAfterAt = match[3] === undefined ? null : Number(match[3])
+  return new GitHubError(kind, status, retryAfterAt)
+}
+
+export function responseError(response: Response, now: number): GitHubError {
   const { status, headers: responseHeaders } = response
   const retry = responseHeaders.get("Retry-After")
   const remaining = responseHeaders.get("X-RateLimit-Remaining")
@@ -281,10 +308,15 @@ export function githubFetch(path: string, token: string, extra: Record<string, s
 export async function repoAccess(
   repo: string,
   token: string,
+  now = Date.now(),
 ): Promise<{ private: boolean } | null> {
   const response = await githubFetch(`/repos/${repo}`, token)
-  if ([401, 403, 404].includes(response.status)) return null
-  if (!response.ok) throw responseError(response, Date.now())
+  if (!response.ok) {
+    const error = responseError(response, now)
+    if (error.kind === "rate" || response.status === 401) throw error
+    if (response.status === 403 || response.status === 404) return null
+    throw error
+  }
   return z.object({ private: z.boolean() }).parse(await response.json())
 }
 
@@ -298,17 +330,23 @@ export async function repoInstallation(repo: string, jwt: string) {
   return data.suspended_at ? null : data.id
 }
 
-export async function resolveSha(repo: string, sha: string, token: string): Promise<string> {
+export async function resolveSha(
+  repo: string,
+  sha: string,
+  token: string,
+  now = Date.now(),
+): Promise<string> {
   const response = await githubFetch(`/repos/${repo}/commits/${sha}`, token, {
     Accept: "application/vnd.github.sha",
   })
-  if ([403, 404, 422].includes(response.status)) {
-    throw new RequestError(
-      response.status === 403 ? 403 : 404,
-      "Commit not found or repository is private without the GitHub App installed",
-    )
+  if (!response.ok) {
+    const error = responseError(response, now)
+    if (error.kind === "rate" || response.status === 401) throw error
+    if ([403, 404, 422].includes(response.status)) {
+      throw new RequestError(404, NOT_FOUND_OR_PRIVATE_MESSAGE)
+    }
+    throw error
   }
-  if (!response.ok) throw responseError(response, Date.now())
   return z
     .string()
     .regex(/^[a-f\d]{40}$/i)

@@ -1,6 +1,13 @@
 import { latest, passedConclusion, verdict, type Run } from "./_lean/Lookout/Model.ts"
 import type { Store, TransactionalStore } from "./core.ts"
-import { GitHubError, hasActiveWorkflows, repoAccess, resolveSha, workflowRuns } from "./github.ts"
+import {
+  NOT_FOUND_OR_PRIVATE_MESSAGE,
+  asGitHubError,
+  hasActiveWorkflows,
+  repoAccess,
+  resolveSha,
+  workflowRuns,
+} from "./github.ts"
 import {
   DAY,
   type CommitState,
@@ -137,10 +144,19 @@ export class OwnerCore {
     const cached = await this.store.get<RepoState>(key)
     if (cached && (cached.installed || cached.at + CACHE_TTL > now)) return cached
     const installationId = await this.services.installation(repo)
-    const state: RepoState =
-      installationId === null
-        ? { installed: false, at: now }
-        : { installed: true, installationId, at: now }
+    if (installationId === null) {
+      if (!cached) return { installed: false, at: now }
+      const state: RepoState = { ...cached, installed: false, at: now }
+      await this.store.put(key, state)
+      return state
+    }
+    const state: RepoState = {
+      installed: true,
+      installationId,
+      isPrivate: cached?.isPrivate,
+      visibilityAt: cached?.visibilityAt,
+      at: now,
+    }
     await this.store.put(key, state)
     return state
   }
@@ -190,6 +206,7 @@ export class OwnerCore {
           installed: true,
           installationId,
           isPrivate,
+          visibilityAt: now,
           at: now,
         } satisfies RepoState)
         await store.put(seenKey, now)
@@ -203,7 +220,13 @@ export class OwnerCore {
       ].flatMap((prefix) => this.waiters(tag(repo, prefix)))
       for (const [socket, waiter] of matching) {
         if (waiter.repoLower !== repo || !run.head_sha.startsWith(waiter.sha)) continue
-        if (waiter.mode === "webhook") await this.wake(socket, waiter, now)
+        if (waiter.mode === "webhook") {
+          try {
+            await this.wake(socket, waiter, now)
+          } catch {
+            this.close(socket, 1011, "Wait evaluation failed")
+          }
+        }
       }
       await this.rearm(now)
     })
@@ -229,10 +252,13 @@ export class OwnerCore {
         else await this.store.put(key, { ...repo, installed, at: now })
       }
       for (const repo of repositories) {
-        await this.store.put(repoKey(repo.full_name), {
+        const key = repoKey(repo.full_name)
+        const existing = await this.store.get<RepoState>(key)
+        await this.store.put(key, {
           installed,
           installationId,
-          isPrivate: repo.private,
+          isPrivate: repo.private ?? existing?.isPrivate,
+          visibilityAt: repo.private === undefined ? existing?.visibilityAt : now,
           at: now,
         } satisfies RepoState)
       }
@@ -243,13 +269,13 @@ export class OwnerCore {
     })
   }
 
+  private isRecentlyPublic(config: RepoState | undefined, now: number): boolean {
+    return config?.isPrivate === false && (config.visibilityAt ?? config.at) + CACHE_TTL > now
+  }
+
   private async allowed(userId: number, repo: string, config: RepoState | undefined, now: number) {
-    if (config?.isPrivate === false) return true
-    try {
-      return await this.services.canAccessRepo(userId, repo, now)
-    } catch {
-      return false
-    }
+    if (this.isRecentlyPublic(config, now)) return true
+    return this.services.canAccessRepo(userId, repo, now)
   }
 
   private async pollToken(userId: number, now: number) {
@@ -260,23 +286,29 @@ export class OwnerCore {
   }
 
   private async publicRepo(repo: string, token: string, now: number) {
-    const access = await repoAccess(repo, token)
     const key = repoKey(repo)
     const config = await this.store.get<RepoState>(key)
-    if (config?.isPrivate !== access?.private) {
-      await this.store.put(key, {
-        ...config,
-        installed: false,
-        isPrivate: access?.private,
-        at: config?.at ?? now,
-      } satisfies RepoState)
+    if (config && !config.installed && this.isRecentlyPublic(config, now)) return
+    let access: { private: boolean } | null
+    try {
+      access = await repoAccess(repo, token, now)
+    } catch (error) {
+      const gh = asGitHubError(error)
+      if (gh?.status === 401) {
+        throw new RequestError(403, "Sign in with GitHub again to wait on a public repository")
+      }
+      throw error
     }
     if (!access) {
-      throw new RequestError(
-        404,
-        "Repository not found or private without the GitHub App installed",
-      )
+      if (config) await this.store.delete(key)
+      throw new RequestError(404, NOT_FOUND_OR_PRIVATE_MESSAGE)
     }
+    await this.store.put(key, {
+      installed: false,
+      isPrivate: access.private,
+      visibilityAt: now,
+      at: now,
+    } satisfies RepoState)
     if (access.private)
       throw new RequestError(403, "Install the GitHub App to wait on a private repository")
   }
@@ -417,12 +449,25 @@ export class OwnerCore {
       const config = await this.settings(repo, now)
       if (config.installed) {
         if (!(await this.allowed(identity.userId, repo, config, now))) {
-          throw new RequestError(403, "You do not have read access to this repository")
+          throw new RequestError(404, NOT_FOUND_OR_PRIVATE_MESSAGE)
         }
       } else {
         const token = await this.pollToken(identity.userId, now)
         await this.publicRepo(repo, token, now)
-        if (sha.length < 40) sha = await resolveSha(repo, sha, token)
+        if (sha.length < 40) {
+          try {
+            sha = await resolveSha(repo, sha, token, now)
+          } catch (error) {
+            const gh = asGitHubError(error)
+            if (gh?.status === 401) {
+              throw new RequestError(
+                403,
+                "Sign in with GitHub again to wait on a public repository",
+              )
+            }
+            throw error
+          }
+        }
         const existing = await this.store.get<Poll>(pollKey(repo, sha))
         const previous = await this.store.get<SavedCommit>(commitKey(repo, sha))
         if (
@@ -433,22 +478,31 @@ export class OwnerCore {
           try {
             await this.poll(repo, sha, token, now, existing?.interval ?? POLL_START / 2)
           } catch (error) {
-            if (error instanceof GitHubError && error.kind === "auth") {
+            const gh = asGitHubError(error)
+            if (gh?.kind === "auth") {
               throw new RequestError(
-                error.status === 404 ? 404 : 403,
-                "GitHub denied access to this repository's workflow runs",
+                gh.status === 401 ? 403 : 404,
+                gh.status === 401
+                  ? "Sign in with GitHub again to wait on a public repository"
+                  : NOT_FOUND_OR_PRIVATE_MESSAGE,
               )
             }
             throw error
           }
         }
       }
+      const hasRuns = (await this.store.list({ prefix: runPrefix(repo, sha), limit: 1 })).size > 0
+      const savedCommit = await this.store.get<SavedCommit>(commitKey(repo, sha))
+      const waitStart =
+        hasRuns || (savedCommit?.noCiUntil ?? 0) > now
+          ? query.since
+          : Math.max(query.since, seconds(now) - (NO_CI - SETTLE))
       const waiter: Waiter = {
         ...identity,
         repo,
         repoLower: repo.toLowerCase(),
         sha,
-        waitStart: query.since,
+        waitStart,
         deadline: acceptedAt + query.timeout * 1000,
         nextAt: 0,
         delaySeconds: 0,
@@ -459,7 +513,13 @@ export class OwnerCore {
       if (result) {
         this.result(socket, result)
       } else {
-        this.send(socket, { type: "waiting", repo, sha, mode: waiter.mode })
+        this.send(socket, {
+          type: "waiting",
+          repo,
+          sha,
+          mode: waiter.mode,
+          since: waiter.waitStart,
+        })
       }
       await this.rearm(this.clock())
       return response
@@ -469,23 +529,30 @@ export class OwnerCore {
   status(userId: number, repo?: string, sha?: string): Promise<CommitState[]> {
     return this.serial(async () => {
       const now = this.clock()
+      if (repo) {
+        const config = await this.store.get<RepoState>(repoKey(repo))
+        if (!(await this.allowed(userId, repo, config, now))) {
+          throw new RequestError(404, NOT_FOUND_OR_PRIVATE_MESSAGE)
+        }
+        const result: CommitState[] = []
+        for (const commit of await this.commits(repo, sha)) {
+          result.push(await this.state(commit, seconds(now), now))
+          if (result.length === (sha ? 1 : 20)) break
+        }
+        return result
+      }
       const result: CommitState[] = []
       const access = new Map<string, boolean>()
-      for (const commit of await this.commits(repo, sha)) {
+      for (const commit of await this.commits()) {
         const key = repoKey(commit.repo)
         if (!access.has(key)) {
           const config = await this.store.get<RepoState>(key)
-          // An expired negative cache does not establish public visibility.
-          const verified =
-            config?.installed || (config && config.at + CACHE_TTL > now) ? config : undefined
-          access.set(key, await this.allowed(userId, commit.repo, verified, now))
+          access.set(key, await this.allowed(userId, commit.repo, config, now))
         }
         if (!access.get(key)) continue
         result.push(await this.state(commit, seconds(now), now))
-        if (result.length === (sha ? 1 : 20)) break
+        if (result.length === 20) break
       }
-      if (repo && access.size && !result.length)
-        throw new RequestError(403, "You do not have read access to this repository")
       return result
     })
   }
@@ -529,7 +596,7 @@ export class OwnerCore {
     ) {
       this.send(socket, {
         type: "error",
-        message: "You do not have read access to this repository",
+        message: NOT_FOUND_OR_PRIVATE_MESSAGE,
       })
       this.close(socket, 1008)
       return
@@ -591,10 +658,8 @@ export class OwnerCore {
         await this.poll(waiter.repo, waiter.sha, token, now, poll.interval)
         return
       } catch (error) {
-        if (
-          error instanceof RequestError ||
-          (error instanceof GitHubError && error.kind === "auth")
-        ) {
+        const gh = asGitHubError(error)
+        if (error instanceof RequestError || gh?.kind === "auth") {
           this.send(socket, {
             type: "error",
             message:
@@ -606,7 +671,7 @@ export class OwnerCore {
           continue
         }
         const interval = Math.min(poll.interval * 2, POLL_MAX)
-        const retryAt = error instanceof GitHubError ? (error.retryAfterAt ?? 0) : 0
+        const retryAt = gh?.retryAfterAt ?? 0
         await this.store.put(key, {
           interval,
           nextAt: Math.max(this.clock() + interval, retryAt),

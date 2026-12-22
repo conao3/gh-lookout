@@ -301,7 +301,7 @@ fn wait_reconnects_with_the_same_since_and_remaining_timeout() {
     let (listener, url) = listen();
     let server = thread::spawn(move || {
         let mut queries = vec![];
-        for attempt in 0..3 {
+        for attempt in 0..4 {
             let (stream, _) = listener.accept().unwrap();
             let mut socket = accept_hdr(stream, |request: &Request, response: Response| {
                 let url = Url::parse(&format!("http://localhost{}", request.uri())).unwrap();
@@ -313,26 +313,39 @@ fn wait_reconnects_with_the_same_since_and_remaining_timeout() {
                 Ok(response)
             })
             .unwrap();
-            if attempt == 2 {
-                socket.send(ws_result("succeeded")).unwrap();
-            } else {
-                socket
-                    .send(Message::Text(r#"{"type":"waiting"}"#.into()))
-                    .unwrap();
+            match attempt {
+                0 => {
+                    // Disconnect before sending `waiting`: reconnect should still omit `since`.
+                }
+                1 | 2 => {
+                    socket
+                        .send(Message::Text(
+                            r#"{"type":"waiting","since":1796040000}"#.into(),
+                        ))
+                        .unwrap();
+                }
+                _ => {
+                    socket.send(ws_result("succeeded")).unwrap();
+                }
             }
             socket.close(None).unwrap();
         }
-        assert!(
-            queries
-                .iter()
-                .all(|query| query["since"] == queries[0]["since"])
+        assert!(!queries[0].contains_key("since"));
+        assert!(!queries[1].contains_key("since"));
+        assert_eq!(
+            queries[2].get("since").map(String::as_str),
+            Some("1796040000")
+        );
+        assert_eq!(
+            queries[3].get("since").map(String::as_str),
+            Some("1796040000")
         );
         let remaining = |attempt: usize| queries[attempt]["timeout"].parse::<u64>().unwrap();
-        assert!(remaining(0) > remaining(1));
-        assert!(remaining(1) >= remaining(2) + 2);
+        assert!(remaining(1) > remaining(2));
+        assert!(remaining(2) >= remaining(3) + 2);
     });
     let output = authenticated(dir.path(), &url)
-        .args(["wait", REPO, SHA, "--timeout", "15"])
+        .args(["wait", REPO, SHA, "--timeout", "20"])
         .output()
         .unwrap();
     server.join().unwrap();

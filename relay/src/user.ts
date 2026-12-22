@@ -1,4 +1,4 @@
-import { type OAuthTokens, type StoredInstallation, GitHubError } from "./github.ts"
+import { type OAuthTokens, type StoredInstallation, asGitHubError } from "./github.ts"
 import {
   type Account,
   type RunRecord,
@@ -174,7 +174,8 @@ export class UserCore {
     try {
       tokens = await this.services.refreshToken(oauth.refreshToken)
     } catch (error) {
-      if (!(error instanceof GitHubError) || error.kind !== "auth") throw error
+      const gh = asGitHubError(error)
+      if (!gh || gh.kind !== "auth") throw error
       return this.store.transaction(async (store) => {
         const current = await store.get<OAuth>("oauth")
         if (current?.version !== oauth.version) return current
@@ -193,19 +194,55 @@ export class UserCore {
 
   async canAccessRepo(repo: string, now: number): Promise<boolean> {
     const key = `access:repo:${repo.toLowerCase()}`
-    const token = await this.getFreshUserToken(now)
-    const oauth = await this.store.get<OAuth>("oauth")
-    if (!token || oauth?.accessToken !== token) return false
-    const cached = await this.store.get<{ at: number; allowed: boolean; version: string }>(key)
-    if (cached?.version === oauth.version && now - cached.at < (cached.allowed ? DAY : 600_000)) {
-      return cached.allowed
+    let lastAllowed = false
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const token = await this.getFreshUserToken(now)
+      const oauth = await this.store.get<OAuth>("oauth")
+      if (!token) return false
+      if (!oauth || oauth.accessToken !== token) {
+        if (attempt === 0 && oauth) continue
+        return false
+      }
+      const cached = await this.store.get<{ at: number; allowed: boolean; version: string }>(key)
+      if (cached?.version === oauth.version && now - cached.at < (cached.allowed ? DAY : 600_000)) {
+        return cached.allowed
+      }
+      let allowed: boolean
+      try {
+        allowed = (await this.services.repoAccess(repo, token)) !== null
+      } catch (error) {
+        const gh = asGitHubError(error)
+        if (gh?.status === 401) {
+          if (
+            attempt === 0 &&
+            oauth.refreshToken &&
+            (oauth.refreshExpiresAt === null || oauth.refreshExpiresAt > now)
+          ) {
+            this.refreshing ??= this.refresh(oauth).finally(() => {
+              this.refreshing = undefined
+            })
+            if (await this.refreshing) continue
+          }
+          await this.store.transaction(async (store) => {
+            if ((await store.get<OAuth>("oauth"))?.version === oauth.version) {
+              await this.clearAuthorization(store)
+            }
+          })
+          return false
+        }
+        throw error
+      }
+      lastAllowed = allowed
+      const saved = await this.store.transaction(async (store) => {
+        const current = await store.get<OAuth>("oauth")
+        if (!current) return false
+        if (current.version !== oauth.version) return null
+        await store.put(key, { allowed, at: now, version: oauth.version })
+        return allowed
+      })
+      if (saved !== null) return saved
     }
-    const allowed = (await this.services.repoAccess(repo, token)) !== null
-    return this.store.transaction(async (store) => {
-      if ((await store.get<OAuth>("oauth"))?.version !== oauth.version) return false
-      await store.put(key, { allowed, at: now, version: oauth.version })
-      return allowed
-    })
+    return (await this.store.get<OAuth>("oauth")) ? lastAllowed : false
   }
 
   async recordWatchedOwner(owner: string) {
