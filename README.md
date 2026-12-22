@@ -1,26 +1,56 @@
+![gh-lookout](docs/assets/banner.png)
+
 # gh-lookout
 
-Wait for a commit's GitHub Actions result from your terminal without running a local daemon or polling GitHub from your machine.
+`gh run watch` polls GitHub for a workflow run and its jobs every 3 seconds ([source](https://github.com/cli/cli/blob/v2.105.0/pkg/cmd/run/watch/watch.go#L231-L241)): **2,400 REST API requests per hour** for each waiting agent. Three agents waiting concurrently make **7,200 requests per hour**, exceeding GitHub's [5,000-request hourly limit](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) and causing every `gh` command on your account to fail until the hour resets.
 
-`gh-lookout.conao3.com` receives `workflow_run` webhooks for repositories with the `gh-lookout` GitHub App installed, shares conditional `ETag` (`304 Not Modified`) polling for external public repositories without the App, and wakes every `gh lookout wait` over WebSocket.
+Run one command inside your Git checkout after pushing:
+
+```sh
+gh lookout wait
+```
+
+The hosted Cloudflare Workers and Durable Objects relay at [gh-lookout.conao3.com](https://gh-lookout.conao3.com) receives GitHub `workflow_run` webhooks once (or shares one conditional `ETag` poll per commit for external public repositories), evaluates the commit verdict with a Lean 4 verified model, and wakes every waiting terminal over WebSocket the moment CI settles:
+
+```text
+# Before: 2,400 REST requests/hour per agent (7,200/hour across 3 concurrent agents)
+$ gh run watch
+gh: API rate limit exceeded for user ID ... (HTTP 403)
+
+# After: 0 GitHub API requests from your machine, woken over WebSocket
+$ git push
+$ gh lookout wait
+conao3/gh-lookout f5c4255 success
+  CI success https://github.com/conao3/gh-lookout/actions/runs/46111336090
+  Release success https://github.com/conao3/gh-lookout/actions/runs/46111652418
+$ echo $?
+0
+```
+
+![gh-lookout landing page](docs/assets/web-home.png)
+
+*Landing page at [gh-lookout.conao3.com](https://gh-lookout.conao3.com) (sample data, light theme).*
 
 ## Get started
 
 ```sh
 gh extension install conao3/gh-lookout
 gh lookout login
-gh lookout wait OWNER/REPO SHA
+gh lookout wait
 ```
 
-For the standalone CLI, run `cargo install gh-lookout` and use `gh-lookout` in place of `gh lookout` in the examples.
+For the standalone binary, run `cargo install gh-lookout` and invoke `gh-lookout` in place of `gh lookout`.
 
-Install the [gh-lookout GitHub App](https://github.com/apps/gh-lookout/installations/new) for private repositories and zero-API webhook updates. Lookout verifies your GitHub read access before returning results for any private repository.
+| Repository | GitHub App | Delivery and access check |
+| --- | --- | --- |
+| Public (external OSS) | Optional | Shared singleflight `ETag` (`304 Not Modified`) polling per commit; stops when all waiting terminals disconnect |
+| Public or private | [Install `gh-lookout`](https://github.com/apps/gh-lookout/installations/new) | Event-driven `workflow_run` webhooks; private repositories require verified GitHub read access |
 
 ## Commands
 
-- `gh lookout login [--url URL] [--label NAME]` starts a device sign-in flow and prints a code to approve in your browser. Pass `--with-token` to read a CLI token from standard input. Create or revoke tokens on your [account page](https://gh-lookout.conao3.com/account).
-- `gh lookout wait [OWNER/REPO SHA] [--timeout 1800] [--json]` waits until all workflow runs on the commit settle and exits with the commit's verdict. Accepts a full 40-character SHA or a prefix of at least 7 hexadecimal characters. With neither argument, it uses the current Git repository's GitHub `origin` and `HEAD`.
-- `gh lookout status [OWNER/REPO [SHA]] [--json]` shows recent commits across your watched owners, or the state of one repository or commit. Use `gh lookout status --head [--json]` to show the status of the current Git repository's GitHub `origin` and `HEAD`. This reads the relay's cached status; use `wait` to start watching a commit.
+- `gh lookout login [--url URL] [--label NAME] [--with-token]` starts a device sign-in flow and prints a direct verification URL and confirmation code. Pass `--with-token` to read a CLI token from standard input.
+- `gh lookout wait [[OWNER/REPO] SHA] [--timeout 1800] [--json]` waits over WebSocket until all workflow runs on the commit settle and exits with the commit's verdict. Accepts a full 40-character SHA or a 7 to 40 hex-character prefix. Run `gh lookout wait` inside a Git checkout to resolve `origin` and `HEAD` automatically, or `gh lookout wait <SHA>` to resolve `origin` for a specific commit.
+- `gh lookout status [OWNER/REPO [SHA]] [--head] [--json]` prints recent cached commits across your watched owners, a specific repository or commit, or the current Git checkout (`--head`). `status` reads cached relay state and always exits `0` when the query succeeds; use `wait` to watch a commit and exit on its verdict.
 
 | `wait` exit code | Result |
 | --- | --- |
@@ -31,13 +61,19 @@ Install the [gh-lookout GitHub App](https://github.com/apps/gh-lookout/installat
 | `4` | Error |
 | `5` | Action required (workflow approval needed) |
 
+## Account and quota
+
+![gh-lookout account page](docs/assets/web-account.png)
+
+*Account dashboard at [gh-lookout.conao3.com/account](https://gh-lookout.conao3.com/account) (sample `octocat` data, light theme).*
+
+Each GitHub account receives immediate results for the first 500 completed runs per week (resetting Monday at 00:00 UTC). Additional results arrive 10 minutes after completion until the weekly reset. [GitHub Sponsors](https://github.com/sponsors/conao3) receive immediate delivery at every volume.
+
+Sign in at [gh-lookout.conao3.com/account](https://gh-lookout.conao3.com/account) to check weekly usage, issue or revoke up to 20 hashed named CLI tokens, or disconnect your GitHub authorization.
+
 ## Configuration
 
-The CLI connects to [gh-lookout.conao3.com](https://gh-lookout.conao3.com) by default and stores `url` and `token` in `~/.config/gh-lookout/config.toml` (or `$XDG_CONFIG_HOME/gh-lookout/config.toml`) with mode `0600`. Set `GH_LOOKOUT_URL` or `GH_LOOKOUT_TOKEN` to override the saved values.
-
-## Quota
-
-Each GitHub account gets immediate results for the first 500 completed runs per week (resetting Monday at 00:00 UTC). Additional results are delayed by 10 minutes. [GitHub Sponsors](https://github.com/sponsors/conao3) have no delay.
+The CLI connects to [gh-lookout.conao3.com](https://gh-lookout.conao3.com) by default and stores `url` and `token` in `~/.config/gh-lookout/config.toml` (or `$XDG_CONFIG_HOME/gh-lookout/config.toml`) with mode `0600`. Non-empty `GH_LOOKOUT_URL` and `GH_LOOKOUT_TOKEN` environment variables override the saved values.
 
 ## Name
 
@@ -51,21 +87,13 @@ nix develop --command make audit
 nix build
 ```
 
-CI runs `make check`, which builds the Lean model and checks proof hygiene under `lean/` using `lean/leankeel.toml`. The separate `make audit` target uses `lean-leanassay` at `da091b2d76c449ecb2894de1e7f9650c5a2edb0f`. The audit reports 36 mutants, 32 killed, 4 equivalent, 0 holes, and 0 timeouts.
+`make check` verifies formatting, Rust lints and tests, Lean 4 proof hygiene, generated TypeScript synchronization, Relay checks and tests, and the Worker deployment bundle. `make audit` runs theorem mutation testing on the Lean verdict model (see [AGENTS.md](AGENTS.md) for architecture and theorem details).
 
 After editing `lean/Lookout/Model.lean`, regenerate the TypeScript module used by the Worker:
 
 ```sh
 nix develop --command leanfran-typescript project generate \
   --lake-dir lean --output-dir relay/src/_lean --modules Lookout.Model
-```
-
-Preview the Worker bundle locally:
-
-```sh
-cd relay
-nix develop .. --command vp install --frozen-lockfile
-nix develop .. --command ./node_modules/.bin/wrangler deploy --dry-run
 ```
 
 ## Release
