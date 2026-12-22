@@ -5,8 +5,8 @@ check:
 	lake -d lean build --wfail
 	leankeel --output text source check-source --config lean/leankeel.toml --paths lean
 	@dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
-		leanfran-typescript project generate --lake-dir lean --output-dir "$$dir" --modules Lookout.Model && \
-		diff -u relay/src/_lean/Lookout/Model.ts "$$dir/Lookout/Model.ts"
+		lake -d lean env leanfran --lang typescript module generate --module-name Lookout.Model --output-file "$$dir/Model.ts" && \
+		diff -u relay/src/_lean/Lookout/Model.ts "$$dir/Model.ts"
 	cargo test
 	cd relay && vp install --frozen-lockfile && vp run check && ./node_modules/.bin/wrangler deploy --dry-run
 

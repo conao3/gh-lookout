@@ -8,12 +8,12 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     leankeel = {
-      url = "github:conao3/rust-leankeel/a5815bf6a1432902444e14514e26b9421ea0a1f0";
+      url = "github:conao3/rust-leankeel";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.leanfran.follows = "leanfran";
     };
     leanfran = {
-      url = "github:conao3/lean-leanfran/1bb464c6d419da8037698053f52dd23476a042d9";
+      url = "github:conao3/lean-leanfran";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
@@ -29,7 +29,7 @@
       perSystem =
         { pkgs, system, ... }:
         let
-          leanfran = inputs.leanfran.packages.${system}.typescript;
+          leanfran = inputs.leanfran.packages.${system}.leanfran;
           nodejs = pkgs.nodejs_26;
           pnpm = pkgs.pnpm.override { nodejs-slim = pkgs.nodejs-slim_26; };
           vp = pkgs.writeShellApplication {

@@ -92,8 +92,9 @@ nix build
 After editing `lean/Lookout/Model.lean`, regenerate the TypeScript module used by the Worker:
 
 ```sh
-nix develop --command leanfran-typescript project generate \
-  --lake-dir lean --output-dir relay/src/_lean --modules Lookout.Model
+nix develop --command sh -c 'lake -d lean build --wfail && \
+  lake -d lean env leanfran --lang typescript module generate \
+    --module-name Lookout.Model --output-file relay/src/_lean/Lookout/Model.ts'
 ```
 
 ## Release

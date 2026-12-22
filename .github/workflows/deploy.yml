@@ -24,7 +24,7 @@ jobs:
         run: |
           nix develop --command lake -d lean build --wfail
           nix develop --command leankeel --output text source check-source --config lean/leankeel.toml --paths lean
-          nix develop --command sh -c 'dir=$(mktemp -d); trap "rm -rf \"$dir\"" EXIT; leanfran-typescript project generate --lake-dir lean --output-dir "$dir" --modules Lookout.Model && diff -u relay/src/_lean/Lookout/Model.ts "$dir/Lookout/Model.ts"'
+          nix develop --command sh -c 'dir=$(mktemp -d); trap "rm -rf \"$dir\"" EXIT; lake -d lean env leanfran --lang typescript module generate --module-name Lookout.Model --output-file "$dir/Model.ts" && diff -u relay/src/_lean/Lookout/Model.ts "$dir/Model.ts"'
       - run: nix develop ..#default --command vp install --frozen-lockfile
       - run: nix develop ..#default --command vp run check
       - name: Dry-run Worker bundle deployment
