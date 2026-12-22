@@ -139,6 +139,8 @@ jobs:
           persist-credentials: false
       - name: Install the Rust toolchain
         run: rustup toolchain install
+      - name: Test
+        run: cargo test --locked
       - name: Build
         run: cargo build --locked --release
       - name: Name the binary for gh extensions

@@ -215,6 +215,42 @@ theorem verdict_pending_of_running (runs : List Run) (now waitStart lastEvent se
     simp [hrun, hact] at this
   simp [hne, hall]
 
+theorem verdict_pending_iff (runs : List Run) (now waitStart lastEvent settle noCiAfter : Nat) :
+    verdict runs now waitStart lastEvent settle noCiAfter = .pending ↔
+      ((latest runs = [] ∧ now < waitStart + noCiAfter)
+        ∨ (latest runs).all (fun r => r.completed || r.actionRequired) = false
+        ∨ (latest runs ≠ [] ∧ (latest runs).all (·.completed) = true
+          ∧ (latest runs).any (·.actionRequired) = false
+          ∧ now < lastEvent + settle)) := by
+  unfold verdict
+  by_cases he : (latest runs).isEmpty = true
+  · have hnil : latest runs = [] := List.isEmpty_iff.mp he
+    simp [hnil]
+  · have hne : latest runs ≠ [] := fun h => he (by simp [h])
+    simp only [he, Bool.false_eq_true, ↓reduceIte]
+    by_cases hc : (latest runs).all (fun r => r.completed || r.actionRequired) = true
+    · by_cases ha : (latest runs).any (·.actionRequired) = true
+      · simp [hc, ha, hne]
+      · have ha' : (latest runs).any (·.actionRequired) = false := Bool.eq_false_iff.mpr ha
+        have hcomp : (latest runs).all (·.completed) = true := by
+          rw [List.all_eq_true]
+          intro r hr
+          have h1 := List.all_eq_true.mp hc r hr
+          have h2 : r.actionRequired = false := by
+            cases h : r.actionRequired
+            · rfl
+            · exact absurd (List.any_eq_true.mpr ⟨r, hr, h⟩) ha
+          simp [h2] at h1
+          exact h1
+        by_cases hs : now < lastEvent + settle
+        · simp [hc, ha', hs, hne, hcomp]
+        · by_cases hp : (latest runs).all (·.passed) = true
+          · simp [hc, ha', hs, hp, hne]
+          · simp [hc, ha', hs, hp, hne]
+    · have hc' : (latest runs).all (fun r => r.completed || r.actionRequired) = false :=
+        Bool.eq_false_iff.mpr hc
+      simp [hc']
+
 theorem verdict_noCi_iff (runs : List Run) (now waitStart lastEvent settle noCiAfter : Nat) :
     verdict runs now waitStart lastEvent settle noCiAfter = .noCi ↔
       (latest runs = [] ∧ waitStart + noCiAfter ≤ now) := by

@@ -19,8 +19,16 @@ jobs:
         with:
           fetch-depth: 0
       - uses: cachix/install-nix-action@v32.1.1
+      - name: Verify Lean model and generated TypeScript
+        working-directory: .
+        run: |
+          nix develop --command lake -d lean build --wfail
+          nix develop --command leankeel --output text source check-source --config lean/leankeel.toml --paths lean
+          nix develop --command sh -c 'dir=$(mktemp -d); trap "rm -rf \"$dir\"" EXIT; leanfran-typescript project generate --lake-dir lean --output-dir "$dir" --modules Lookout.Model && diff -u relay/src/_lean/Lookout/Model.ts "$dir/Lookout/Model.ts"'
       - run: nix develop ..#default --command vp install --frozen-lockfile
       - run: nix develop ..#default --command vp run check
+      - name: Dry-run Worker bundle deployment
+        run: nix develop ..#default --command ./node_modules/.bin/wrangler deploy --dry-run
       - name: Push master to deploy branch
         working-directory: .
         run: git push origin HEAD:refs/heads/deploy

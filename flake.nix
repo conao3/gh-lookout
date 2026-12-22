@@ -22,6 +22,7 @@
     inputs.flake-parts.lib.mkFlake { inherit inputs; } {
       systems = [
         "x86_64-linux"
+        "aarch64-linux"
         "aarch64-darwin"
       ];
       imports = [ inputs.treefmt-nix.flakeModule ];
@@ -36,6 +37,10 @@
             runtimeInputs = [
               nodejs
               pnpm
+            ]
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+              pkgs.coreutils
+              pkgs.patchelf
             ];
             text = ''
               workspace_root="$PWD"
@@ -63,6 +68,35 @@
               }-musl/tsrs"
               if [[ -z "''${TSRS_BINARY:-}" && -x "$tsrs_static" ]]; then
                 export TSRS_BINARY="$tsrs_static"
+              fi
+              workerd_pkg="@cloudflare/workerd-linux-${
+                if pkgs.stdenv.hostPlatform.isAarch64 then "arm64" else "64"
+              }"
+              workerd_bin="$workspace_root/node_modules/.pnpm/node_modules/$workerd_pkg/bin/workerd"
+              if [[ ! -x "$workerd_bin" ]]; then
+                for candidate in "$workspace_root"/node_modules/.pnpm/@cloudflare+workerd-linux-*/node_modules/"$workerd_pkg"/bin/workerd; do
+                  if [[ -x "$candidate" ]]; then
+                    workerd_bin="$candidate"
+                    break
+                  fi
+                done
+              fi
+              if [[ -z "''${MINIFLARE_WORKERD_PATH:-}" && -x "$workerd_bin" ]] && ! "$workerd_bin" --version >/dev/null 2>&1; then
+                cache_dir="''${XDG_CACHE_HOME:-$HOME/.cache}/gh-lookout"
+                mkdir -p "$cache_dir"
+                workerd_real="$(readlink -f "$workerd_bin")"
+                stat_sig="$(stat -c '%Y:%s' "$workerd_real")"
+                linker="${pkgs.stdenv.cc.bintools.dynamicLinker}"
+                key="$(printf '%s\n%s\n%s\n' "$workerd_real" "$stat_sig" "$linker" | sha256sum | cut -d' ' -f1)"
+                patched="$cache_dir/workerd-$key"
+                if [[ ! -x "$patched" ]]; then
+                  tmp_workerd="$(mktemp "$cache_dir/.workerd.XXXXXX")"
+                  cp "$workerd_real" "$tmp_workerd"
+                  chmod 0755 "$tmp_workerd"
+                  patchelf --set-interpreter "$linker" "$tmp_workerd"
+                  mv -f "$tmp_workerd" "$patched"
+                fi
+                export MINIFLARE_WORKERD_PATH="$patched"
               fi
             ''
             + ''

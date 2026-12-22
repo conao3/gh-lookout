@@ -26,39 +26,89 @@ function fromBase64url(text: string): Uint8Array<ArrayBuffer> | null {
   return bytes
 }
 
+const appKeyCache = new Map<string, Promise<CryptoKey>>()
+const appJwtCache = new Map<string, { jwt: string; issuedAtMs: number; expiresAtMs: number }>()
+
+function importAppPrivateKey(pem: string): Promise<CryptoKey> {
+  if (pem.includes("BEGIN RSA PRIVATE KEY")) {
+    throw new Error(
+      "APP_PRIVATE_KEY is in PKCS#1 format (BEGIN RSA PRIVATE KEY); convert it to PKCS#8 with `openssl pkcs8 -topk8 -inform PEM -outform PEM -nocrypt`",
+    )
+  }
+  let cached = appKeyCache.get(pem)
+  if (!cached) {
+    const clean = pem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "")
+    const decoded = atob(clean)
+    const der = new Uint8Array(new ArrayBuffer(decoded.length))
+    for (let i = 0; i < decoded.length; i++) der[i] = decoded.charCodeAt(i)
+    cached = crypto.subtle
+      .importKey("pkcs8", der, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"])
+      .catch((error) => {
+        appKeyCache.delete(pem)
+        throw error
+      })
+    appKeyCache.set(pem, cached)
+  }
+  return cached
+}
+
 export async function appJwt(appId: string, pem: string, now = Date.now()): Promise<string> {
-  const der = Uint8Array.from(atob(pem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "")), (c) =>
-    c.charCodeAt(0),
-  )
-  const key = await crypto.subtle.importKey(
-    "pkcs8",
-    der,
-    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-    false,
-    ["sign"],
-  )
+  const cacheKey = `${appId}:${pem}`
+  const existing = appJwtCache.get(cacheKey)
+  if (existing && now >= existing.issuedAtMs && now < existing.expiresAtMs - 120_000) {
+    return existing.jwt
+  }
+  const key = await importAppPrivateKey(pem)
   const iat = Math.floor(now / 1000) - 60
+  const exp = iat + 540
   const header = base64url(encoder.encode(JSON.stringify({ alg: "RS256", typ: "JWT" })))
-  const claims = base64url(encoder.encode(JSON.stringify({ iat, exp: iat + 540, iss: appId })))
+  const claims = base64url(encoder.encode(JSON.stringify({ iat, exp, iss: appId })))
   const signature = await crypto.subtle.sign(
     "RSASSA-PKCS1-v1_5",
     key,
     encoder.encode(`${header}.${claims}`),
   )
-  return `${header}.${claims}.${base64url(signature)}`
+  const jwt = `${header}.${claims}.${base64url(signature)}`
+  appJwtCache.set(cacheKey, { jwt, issuedAtMs: now, expiresAtMs: exp * 1000 })
+  return jwt
 }
 
 const headers = (token: string) => ({
   Authorization: `Bearer ${token}`,
   Accept: "application/vnd.github+json",
   "User-Agent": "gh-lookout-relay",
+  "X-GitHub-Api-Version": "2022-11-28",
 })
+
+const GITHUB_TIMEOUT_MS = 10_000
+
+async function fetchWithTimeout(
+  input: string | URL,
+  init: RequestInit,
+  timeoutMs = GITHUB_TIMEOUT_MS,
+): Promise<Response> {
+  const controller = new AbortController()
+  const timer = setTimeout(
+    () =>
+      controller.abort(
+        new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+      ),
+    timeoutMs,
+  )
+  try {
+    return await fetch(input, { ...init, signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
 const installationTokenCache = new Map<string, { token: string; expiresAt: number }>()
 const INSTALLATION_TOKEN_MARGIN_MS = 5 * 60_000
 
 export function clearGitHubCaches(): void {
   installationTokenCache.clear()
+  appKeyCache.clear()
+  appJwtCache.clear()
 }
 
 export async function installationToken(
@@ -71,22 +121,23 @@ export async function installationToken(
   if (cached && cached.expiresAt - INSTALLATION_TOKEN_MARGIN_MS > now) {
     return cached.token
   }
-  const found = await fetch(
+  const found = await fetchWithTimeout(
     `https://api.github.com/users/${encodeURIComponent(account)}/installation`,
     {
       headers: headers(jwt),
       redirect: "manual",
-      signal: AbortSignal.timeout(10_000),
     },
   )
   if (!found.ok) throw new Error(`no installation on ${account}: ${found.status}`)
   const { id } = z.object({ id: z.number() }).parse(await found.json())
-  const created = await fetch(`https://api.github.com/app/installations/${id}/access_tokens`, {
-    method: "POST",
-    headers: headers(jwt),
-    redirect: "manual",
-    signal: AbortSignal.timeout(10_000),
-  })
+  const created = await fetchWithTimeout(
+    `https://api.github.com/app/installations/${id}/access_tokens`,
+    {
+      method: "POST",
+      headers: headers(jwt),
+      redirect: "manual",
+    },
+  )
   if (!created.ok) throw new Error(`no installation token: ${created.status}`)
   const parsed = z
     .object({ token: z.string(), expires_at: z.string().optional() })
@@ -104,7 +155,7 @@ export async function isSponsoredBy(
   maintainer: string,
   login: string,
 ): Promise<boolean> {
-  const response = await fetch("https://api.github.com/graphql", {
+  const response = await fetchWithTimeout("https://api.github.com/graphql", {
     method: "POST",
     headers: { ...headers(token), "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -113,7 +164,6 @@ export async function isSponsoredBy(
       variables: { maintainer, login },
     }),
     redirect: "manual",
-    signal: AbortSignal.timeout(10_000),
   })
   if (!response.ok) throw responseError(response, Date.now())
   const raw: unknown = await response.json()
@@ -239,11 +289,10 @@ async function userTokens(
   params: Record<string, string>,
   now: number,
 ): Promise<OAuthTokens> {
-  const response = await fetch("https://github.com/login/oauth/access_token", {
+  const response = await fetchWithTimeout("https://github.com/login/oauth/access_token", {
     method: "POST",
     headers: { Accept: "application/json", "Content-Type": "application/json" },
     body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, ...params }),
-    signal: AbortSignal.timeout(10_000),
   })
   if (!response.ok && response.status !== 400) throw responseError(response, now)
   const data: unknown = await response.json()
@@ -317,10 +366,9 @@ export interface StoredInstallation {
 }
 
 async function userApi(path: string, token: string, now = Date.now()): Promise<Response> {
-  const response = await fetch(new URL(path, API), {
+  const response = await fetchWithTimeout(new URL(path, API), {
     headers: headers(token),
     redirect: "manual",
-    signal: AbortSignal.timeout(10_000),
   })
   if (!response.ok) throw responseError(response, now)
   return response
@@ -373,10 +421,9 @@ export async function listUserInstallations(token: string): Promise<StoredInstal
 }
 
 export function githubFetch(path: string, token: string, extra: Record<string, string> = {}) {
-  return fetch(new URL(path, API), {
+  return fetchWithTimeout(new URL(path, API), {
     headers: { ...headers(token), ...extra },
     redirect: "manual",
-    signal: AbortSignal.timeout(10_000),
   })
 }
 

@@ -19,3 +19,45 @@ jobs:
         run: nix develop --command make check
       - name: Build
         run: nix build
+
+  macos:
+    name: Test CLI (macOS)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+      - name: Test
+        run: cargo test --locked
+
+  audit:
+    name: Audit Lean theorems
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Detect Lean model or audit changes
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" ]]; then
+            range="$BASE_SHA...HEAD"
+          elif [[ -n "$BEFORE_SHA" && "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]]; then
+            range="$BEFORE_SHA..HEAD"
+          else
+            range="HEAD~1..HEAD"
+          fi
+          if git diff --name-only "$range" 2>/dev/null | grep -qE '^(lean/Lookout/Model\.lean|audit/)'; then
+            echo "audit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "audit=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.changes.outputs.audit == 'true'
+        uses: cachix/install-nix-action@v32.1.1
+      - name: Run theorem mutation audit
+        if: steps.changes.outputs.audit == 'true'
+        run: nix develop --command make audit

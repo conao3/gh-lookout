@@ -40,6 +40,19 @@ vi.mock("cloudflare:workers", () => ({
   },
 }))
 
+const utf8 = new TextEncoder()
+
+function compareUtf8(a: string, b: string): number {
+  const left = utf8.encode(a)
+  const right = utf8.encode(b)
+  const len = Math.min(left.length, right.length)
+  for (let i = 0; i < len; i++) {
+    const diff = (left[i] ?? 0) - (right[i] ?? 0)
+    if (diff !== 0) return diff
+  }
+  return left.length - right.length
+}
+
 class Memory implements TransactionalStore {
   private tail = Promise.resolve()
   data = new Map<string, unknown>()
@@ -67,7 +80,7 @@ class Memory implements TransactionalStore {
   async list<T>({ prefix, limit }: { prefix: string; limit?: number }): Promise<Map<string, T>> {
     return new Map(
       [...this.data]
-        .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .toSorted(([a], [b]) => compareUtf8(a, b))
         .filter(([key]) => key.startsWith(prefix))
         .slice(0, limit)
         // oxlint-disable-next-line typescript/no-unsafe-type-assertion
@@ -250,21 +263,34 @@ describe("webhook waits", () => {
     })
   })
 
-  it("handles no CI, timeout, revoked tokens, and maintenance", async () => {
-    let valid = true
-    const { core, sockets, advance, store } = fixture({ hasToken: async () => valid })
+  it("times out a wait when its deadline elapses", async () => {
+    const { core, sockets, advance } = fixture()
     await core.wait(identity, { ...options, timeout: 1 }, start)
     advance(1000)
     await core.alarm()
     expect(sockets[0]?.messages[1]).toMatchObject({ commit: { outcome: "timeout" } })
-    await core.wait(identity, options, start + 1000)
-    advance(119_000)
+  })
+
+  it("returns no_ci when no workflow runs appear within the window", async () => {
+    const { core, sockets, advance } = fixture()
+    await core.wait(identity, options, start)
+    advance(120_000)
     await core.alarm()
-    expect(sockets[1]?.messages[1]).toMatchObject({ commit: { outcome: "no_ci" } })
-    await core.wait(identity, { ...options, since: seconds(start + 120_000) }, start + 120_000)
+    expect(sockets[0]?.messages[1]).toMatchObject({ commit: { outcome: "no_ci" } })
+  })
+
+  it("closes active waits with 1008 when their CLI token is revoked", async () => {
+    let valid = true
+    const { core, sockets } = fixture({ hasToken: async () => valid })
+    await core.wait(identity, options, start)
     valid = false
     await core.workflow("delivery", run(), 55, false)
-    expect(sockets[2]?.code).toBe(1008)
+    expect(sockets[0]?.code).toBe(1008)
+  })
+
+  it("prunes expired run, commit, and seen records during alarm maintenance", async () => {
+    const { core, advance, store } = fixture()
+    await core.workflow("delivery", run(), 55, false)
     advance(15 * 86_400_000)
     await core.alarm()
     expect((await store.list({ prefix: "run:" })).size).toBe(0)
@@ -1164,8 +1190,7 @@ describe("batch 2 concurrency, polling precision, storage pruning, and DoS limit
     expect(fetchMock).toHaveBeenCalledTimes(5)
   })
 
-  it("settles historical completed polls immediately, guards status/attempt regressions, falls back across rate-limited waiters, and paginates runs", async () => {
-    // 1. Historical completed public commit (completed 10 minutes ago) returns result immediately without alarm wait.
+  it("settles historical completed commits immediately and paginates workflow runs beyond 100 items", async () => {
     const tenMinAgo = new Date(start - 600_000).toISOString()
     let pageCalls = 0
     vi.stubGlobal(
@@ -1222,8 +1247,9 @@ describe("batch 2 concurrency, polling precision, storage pruning, and DoS limit
     expect((await historic.core.status(12, repo, sha))[0]?.runs).toHaveLength(105)
     expect((await historic.store.list({ prefix: "poll:" })).size).toBe(0)
     expect(historic.store.alarm).toBe(start + 86_400_000)
+  })
 
-    // 2. Older run_attempt and same-second status regression do not roll back settled commits.
+  it("guards against same-second status regressions and late older run_attempt webhooks", async () => {
     const webhookFix = fixture()
     await webhookFix.core.workflow(
       "d1",
@@ -1246,7 +1272,6 @@ describe("batch 2 concurrency, polling precision, storage pruning, and DoS limit
     )
     webhookFix.advance(30_000)
     expect((await webhookFix.core.status(12, repo, sha))[0]?.outcome).toBe("succeeded")
-    // Late webhook for run_attempt: 1 arrives after settle; outcome must remain succeeded immediately.
     await webhookFix.core.workflow(
       "d4-late-attempt1",
       run({ run_attempt: 1, status: "completed", conclusion: "failure" }),
@@ -1254,8 +1279,9 @@ describe("batch 2 concurrency, polling precision, storage pruning, and DoS limit
       false,
     )
     expect((await webhookFix.core.status(12, repo, sha))[0]?.outcome).toBe("succeeded")
+  })
 
-    // 3. Multi-user rate-limit fallback in alarmPoll & 429 Retry-After / existing-state acceptance on wait.
+  it("falls back across distinct users when a polling waiter hits a GitHub rate limit", async () => {
     const multi = fixture({
       installation: async () => null,
       userToken: async (uid) => `ghu_user_${uid}`,
@@ -1293,7 +1319,6 @@ describe("batch 2 concurrency, polling precision, storage pruning, and DoS limit
         return Response.json({ private: false })
       }),
     )
-    // Fresh commit when rate-limited returns 429 with Retry-After.
     rateLimitUser12 = true
     await expect(
       multi.core.wait(identity, { ...options, sha: "c".repeat(40) }, start),
@@ -1302,12 +1327,10 @@ describe("batch 2 concurrency, polling precision, storage pruning, and DoS limit
       headers: { "Retry-After": "3600" },
     })
 
-    // Start polling with user 34, then user 12 joins even while user 12 is rate-limited (reuses saved state!).
     await multi.core.wait({ userId: 34, tokenId: "tok-34" }, options, start)
     await multi.core.wait(identity, options, start)
     expect(multi.sockets).toHaveLength(2)
 
-    // Reorder or even if user 12 was first: start a second commit where user 12 connects first, then user 34, then user 12 gets rate-limited before alarm!
     const sha2 = "d".repeat(40)
     rateLimitUser12 = false
     await multi.core.wait(identity, { ...options, sha: sha2 }, start)
@@ -1316,7 +1339,6 @@ describe("batch 2 concurrency, polling precision, storage pruning, and DoS limit
     finishRuns = true
     multi.advance(15_000)
     await multi.wake().alarm()
-    // User 34's token succeeded in the same alarm(), advancing sha2 to settle!
     multi.advance(30_000)
     await multi.wake().alarm()
     expect(multi.sockets[2]?.messages[1]).toMatchObject({
@@ -1329,12 +1351,10 @@ describe("batch 2 concurrency, polling precision, storage pruning, and DoS limit
     })
   })
 
-  it("prevents cross-week quota double-counting, preserves no_ci status after TTL, and prunes expired DO keys in 128-key batches", async () => {
-    // 1. Sunday 23:55 UTC quota delay waking Monday 00:05 UTC.
+  it("records quota once across Sunday-to-Monday week rollover and batch-prunes expired repo access entries", async () => {
     const sun2355 = Date.parse("2026-12-06T23:55:00Z")
     const { user, signIn, store: userStore } = userFixture()
     await signIn()
-    // Seed 300 expired access:repo:* entries to verify 128-key chunked batch deletion on rollover/write.
     for (let i = 0; i < 300; i++) {
       await userStore.put(`access:repo:old/repo-${i}`, {
         allowed: true,
@@ -1375,11 +1395,11 @@ describe("batch 2 concurrency, polling precision, storage pruning, and DoS limit
     const secondRun = run({ run_id: 2, updated_at: seconds(sun2355) })
     await ownerCore().workflow("sun-run", secondRun, 55, false)
     await ownerCore().wait(identity, { ...options, since: seconds(sun2355) }, sun2355)
-    currentClock += 30_000 // Sun 23:55:30 -> settles, enters 10m quota delay until Mon 00:05:00
+    currentClock += 30_000
     await ownerCore().alarm()
     expect(sockets[0]?.messages).toHaveLength(1)
 
-    currentClock = Date.parse("2026-12-07T00:05:00Z") // Mon 00:05:00 UTC (new week!)
+    currentClock = Date.parse("2026-12-07T00:05:00Z")
     await ownerCore().alarm()
     expect(sockets[0]?.messages[1]).toMatchObject({
       type: "result",
@@ -1388,14 +1408,13 @@ describe("batch 2 concurrency, polling precision, storage pruning, and DoS limit
         notice: expect.stringContaining("passed 1 completed runs"),
       },
     })
-    // New week quota must still be 0 (not double-counted!).
     expect((await user.usage(currentClock)).count).toBe(0)
 
-    // Trigger weekly rollover / access write and verify all 300 stale access:repo:* keys were batch-pruned.
     expect(await user.canAccessRepo(repo, currentClock)).toBe(true)
     expect((await userStore.list({ prefix: "access:repo:" })).size).toBe(1)
+  })
 
-    // 2. status preserves no_ci after 10-minute noCiUntil expires, and prune reclaims all prefixes & clears alarm.
+  it("preserves no_ci in status after noCiUntil expires and clears Owner alarms when storage is empty", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: URL) => {
@@ -1411,7 +1430,7 @@ describe("batch 2 concurrency, polling precision, storage pruning, and DoS limit
     const pollOwner = fixture({ installation: async () => null })
     await pollOwner.core.wait(identity, options, start)
     expect(pollOwner.sockets[0]?.messages[0]).toMatchObject({ commit: { outcome: "no_ci" } })
-    pollOwner.advance(15 * 60_000) // Past 10-minute noCiUntil
+    pollOwner.advance(15 * 60_000)
     expect((await pollOwner.core.status(12, repo, sha))[0]?.outcome).toBe("no_ci")
 
     await pollOwner.core.changeInstallation(77, "deleted", [])
@@ -1495,62 +1514,63 @@ describe("batch 2 concurrency, polling precision, storage pruning, and DoS limit
   })
 })
 
-describe("batch 3 HTTP hardening, observability, and Web UI safety", () => {
-  it("verifies session HMACs in constant time, rejects empty secrets, hardens OAuth/HTTP methods, logs structured errors, and protects Danger zone actions", async () => {
-    const publicUrl = "https://lookout.test"
-    const sessionSecret = "session-secret"
-    const users = namespace((ctx) => new User(ctx, env))
-    const owners = namespace((ctx) => new Owner(ctx, env))
-    const sponsorsNs = namespace((ctx) => new Sponsors(ctx, env))
-    vi.stubGlobal(
-      "WebSocketRequestResponsePair",
-      class {
-        constructor(
-          public request: string,
-          public response: string,
-        ) {}
-      },
-    )
-    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-    const env = {
-      USERS: users,
-      OWNERS: owners,
-      SPONSORS: sponsorsNs,
-      SESSION_SECRET: sessionSecret,
-      WEBHOOK_SECRET: "webhook-secret",
-      PUBLIC_URL: publicUrl,
-      CLIENT_ID: "client-id",
-      CLIENT_SECRET: "client-secret",
-      FREE_COMPLETED_PER_WEEK: "500",
-      DELAY_SECONDS: "600",
-      MAINTAINER: "conao3",
-    } as unknown as Env
+async function batch3Fixture() {
+  const publicUrl = "https://lookout.test"
+  const sessionSecret = "session-secret"
+  const users = namespace((ctx) => new User(ctx, env))
+  const owners = namespace((ctx) => new Owner(ctx, env))
+  const sponsorsNs = namespace((ctx) => new Sponsors(ctx, env))
+  vi.stubGlobal(
+    "WebSocketRequestResponsePair",
+    class {
+      constructor(
+        public request: string,
+        public response: string,
+      ) {}
+    },
+  )
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+  const env = {
+    USERS: users,
+    OWNERS: owners,
+    SPONSORS: sponsorsNs,
+    SESSION_SECRET: sessionSecret,
+    WEBHOOK_SECRET: "webhook-secret",
+    PUBLIC_URL: publicUrl,
+    CLIENT_ID: "client-id",
+    CLIENT_SECRET: "client-secret",
+    FREE_COMPLETED_PER_WEEK: "500",
+    DELAY_SECONDS: "600",
+    MAINTAINER: "conao3",
+  } as unknown as Env
+  const validCookie =
+    (
+      await sessionCookie(sessionSecret, {
+        login: "octocat",
+        userId: 12,
+        exp: Date.now() + 60_000,
+      })
+    ).split(";")[0] ?? ""
+  await users.get("12").signIn(
+    { id: 12, login: "octocat" },
+    {
+      accessToken: "ghu_mock",
+      refreshToken: null,
+      accessExpiresAt: null,
+      refreshExpiresAt: null,
+    },
+    [],
+    Date.now(),
+  )
+  return { publicUrl, env, validCookie }
+}
 
-    // Empty secret rejected by verify().
+describe("batch 3 HTTP hardening, observability, and Web UI safety", () => {
+  it("rejects empty webhook secrets, tampered session cookies, invalid form Content-Types, and unsupported HTTP methods", async () => {
+    const { publicUrl, env, validCookie } = await batch3Fixture()
     const sig = await sign("non-empty", "payload")
     expect(await verify("", "payload", sig)).toBe(false)
 
-    const validCookie =
-      (
-        await sessionCookie(sessionSecret, {
-          login: "octocat",
-          userId: 12,
-          exp: Date.now() + 60_000,
-        })
-      ).split(";")[0] ?? ""
-    await users.get("12").signIn(
-      { id: 12, login: "octocat" },
-      {
-        accessToken: "ghu_mock",
-        refreshToken: null,
-        accessExpiresAt: null,
-        refreshExpiresAt: null,
-      },
-      [],
-      Date.now(),
-    )
-
-    // Tampered, malformed, and extra-dot session cookies redirect to /signin cleanly.
     for (const badCookie of [
       `${validCookie}x`,
       `${validCookie}.extra`,
@@ -1565,13 +1585,6 @@ describe("batch 3 HTTP hardening, observability, and Web UI safety", () => {
       expect(res.headers.get("Location")).toBe("/signin")
     }
 
-    // /callback?error=access_denied displays an error page and clears STATE_COOKIE instead of looping to /signin.
-    const denied = await worker.fetch(new Request(`${publicUrl}/callback?error=access_denied`), env)
-    expect(denied.status).toBe(400)
-    expect(denied.headers.get("Set-Cookie")).toContain("Max-Age=0")
-    expect(await denied.text()).toContain("Sign-in cancelled")
-
-    // Invalid Content-Type on form POST returns 400 instead of 502.
     const badForm = await worker.fetch(
       new Request(`${publicUrl}/account/tokens/create`, {
         method: "POST",
@@ -1586,7 +1599,6 @@ describe("batch 3 HTTP hardening, observability, and Web UI safety", () => {
     )
     expect(badForm.status).toBe(400)
 
-    // HEAD /signin, HEAD /callback, GET /github, HEAD /api/status return 405 without side effects.
     const headSignin = await worker.fetch(
       new Request(`${publicUrl}/signin`, { method: "HEAD" }),
       env,
@@ -1600,46 +1612,15 @@ describe("batch 3 HTTP hardening, observability, and Web UI safety", () => {
     expect(
       (await worker.fetch(new Request(`${publicUrl}/api/status`, { method: "HEAD" }), env)).status,
     ).toBe(405)
+  })
 
-    // /api/cli/login/start returns verification_uri_complete.
-    const startLogin = await worker.fetch(
-      new Request(`${publicUrl}/api/cli/login/start`, {
-        method: "POST",
-        body: JSON.stringify({ label: "Devbox" }),
-      }),
-      env,
-    )
-    expect(startLogin.status).toBe(200)
-    const loginData = await startLogin.json<{
-      user_code: string
-      verification_uri: string
-      verification_uri_complete: string
-    }>()
-    expect(loginData.verification_uri).toBe(`${publicUrl}/cli/verify`)
-    expect(loginData.verification_uri_complete).toBe(
-      `${publicUrl}/cli/verify?code=${loginData.user_code}`,
-    )
+  it("handles OAuth access_denied without redirect loops and logs redacted structured callback errors", async () => {
+    const { publicUrl, env } = await batch3Fixture()
+    const denied = await worker.fetch(new Request(`${publicUrl}/callback?error=access_denied`), env)
+    expect(denied.status).toBe(400)
+    expect(denied.headers.get("Set-Cookie")).toContain("Max-Age=0")
+    expect(await denied.text()).toContain("Sign-in cancelled")
 
-    // Account page wraps destructive Danger zone actions in <details class="confirm"> and contains no forbidden characters.
-    const accountHtml = await (
-      await worker.fetch(
-        new Request(`${publicUrl}/account`, { headers: { Cookie: validCookie } }),
-        env,
-      )
-    ).text()
-    expect(accountHtml).toMatch(
-      /<details class="confirm">[\s\S]*?action="\/account\/tokens\/revoke-all"[\s\S]*?<\/details>/,
-    )
-    expect(accountHtml).toMatch(
-      /<details class="confirm">[\s\S]*?action="\/account\/disconnect"[\s\S]*?<\/details>/,
-    )
-    expect(accountHtml).not.toMatch(/[\u00b7\u30fb\u2014]/u)
-
-    // Home page reflects argumentless wait and status --head.
-    const homeHtml = await (await worker.fetch(new Request(`${publicUrl}/`), env)).text()
-    expect(homeHtml).toContain("gh lookout wait<br />gh lookout status --head")
-
-    // Structured error logging on callback failure omits secrets and includes route/status metadata.
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {})
     vi.stubGlobal(
       "fetch",
@@ -1659,5 +1640,43 @@ describe("batch 3 HTTP hardening, observability, and Web UI safety", () => {
     expect(logged).not.toContain("client-secret")
     expect(logged).not.toContain("oauth_code")
     errorSpy.mockRestore()
+  })
+
+  it("serves verification_uri_complete, wraps Danger zone actions in confirmation disclosures, and reflects argumentless CLI commands", async () => {
+    const { publicUrl, env, validCookie } = await batch3Fixture()
+    const startLogin = await worker.fetch(
+      new Request(`${publicUrl}/api/cli/login/start`, {
+        method: "POST",
+        body: JSON.stringify({ label: "Devbox" }),
+      }),
+      env,
+    )
+    expect(startLogin.status).toBe(200)
+    const loginData = await startLogin.json<{
+      user_code: string
+      verification_uri: string
+      verification_uri_complete: string
+    }>()
+    expect(loginData.verification_uri).toBe(`${publicUrl}/cli/verify`)
+    expect(loginData.verification_uri_complete).toBe(
+      `${publicUrl}/cli/verify?code=${loginData.user_code}`,
+    )
+
+    const accountHtml = await (
+      await worker.fetch(
+        new Request(`${publicUrl}/account`, { headers: { Cookie: validCookie } }),
+        env,
+      )
+    ).text()
+    expect(accountHtml).toMatch(
+      /<details class="confirm">[\s\S]*?action="\/account\/tokens\/revoke-all"[\s\S]*?<\/details>/,
+    )
+    expect(accountHtml).toMatch(
+      /<details class="confirm">[\s\S]*?action="\/account\/disconnect"[\s\S]*?<\/details>/,
+    )
+    expect(accountHtml).not.toMatch(/[\u00b7\u30fb\u2014]/u)
+
+    const homeHtml = await (await worker.fetch(new Request(`${publicUrl}/`), env)).text()
+    expect(homeHtml).toContain("gh lookout wait<br />gh lookout status --head")
   })
 })

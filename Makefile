@@ -8,7 +8,7 @@ check:
 		leanfran-typescript project generate --lake-dir lean --output-dir "$$dir" --modules Lookout.Model && \
 		diff -u relay/src/_lean/Lookout/Model.ts "$$dir/Lookout/Model.ts"
 	cargo test
-	cd relay && vp install --frozen-lockfile && vp run check
+	cd relay && vp install --frozen-lockfile && vp run check && ./node_modules/.bin/wrangler deploy --dry-run
 
 .PHONY: audit
 audit:

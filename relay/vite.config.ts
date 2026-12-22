@@ -30,7 +30,10 @@ export default defineConfig({
   },
   run: {
     tasks: {
-      check: { command: "vp check && vp test", cache: { untrackedEnv: ["TSRS_BINARY"] } },
+      check: {
+        command: "vp check && vp test",
+        cache: { untrackedEnv: ["TSRS_BINARY", "MINIFLARE_WORKERD_PATH"] },
+      },
     },
   },
 })
