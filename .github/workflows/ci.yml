@@ -20,16 +20,6 @@ jobs:
       - name: Build
         run: nix build
 
-  macos:
-    name: Test CLI (macOS)
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - name: Install the Rust toolchain
-        run: rustup toolchain install
-      - name: Test
-        run: cargo test --locked
-
   audit:
     name: Audit Lean theorems
     runs-on: ubuntu-latest
