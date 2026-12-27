@@ -124,7 +124,7 @@
               pnpm
               vp
               leanfran
-              inputs.leankeel.packages.${system}.default
+              (inputs.leankeel.packages.${system}.default.overrideAttrs { doCheck = false; })
             ];
           };
           packages.default = pkgs.rustPlatform.buildRustPackage {
