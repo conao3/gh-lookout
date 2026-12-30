@@ -1,5 +1,7 @@
 import { expect, it, vi } from "vite-plus/test"
+import { CONTENT_POLICY, htmlResponse } from "../src/html.ts"
 import worker, { type Env } from "../src/index.ts"
+import { errorPage, verifyPage } from "../src/views/account.ts"
 
 vi.mock("cloudflare:workers", () => ({ DurableObject: Object }))
 
@@ -68,6 +70,67 @@ it("renders a single indexable home page with author and project links", async (
       expect.objectContaining({ "@type": "Person", name: "conao3", sameAs: expect.any(Array) }),
     ]),
   })
+})
+
+it("serves /ads.txt for GET and HEAD", async () => {
+  const expected = "google.com, pub-6967466971667895, DIRECT, f08c47fec0942fa0\n"
+  const page = await read("/ads.txt")
+  expect(page).toBe(expected)
+  const response = await get("/ads.txt")
+  expect(response.headers.get("Content-Type")).toBe("text/plain; charset=utf-8")
+  const head = await worker.fetch(new Request(origin + "/ads.txt", { method: "HEAD" }), env)
+  expect(head.status).toBe(200)
+  expect(head.headers.get("Content-Type")).toBe("text/plain; charset=utf-8")
+  expect(await head.text()).toBe(expected)
+})
+
+it("emits AdSense and the Privacy Policy link on the public landing page", async () => {
+  const page = await read("/")
+  expect(page).toContain('<meta name="google-adsense-account" content="ca-pub-6967466971667895" />')
+  expect(page).toMatch(
+    /<script[^>]*async[^>]*src="https:\/\/pagead2\.googlesyndication\.com\/pagead\/js\/adsbygoogle\.js\?client=ca-pub-6967466971667895"[^>]*crossorigin="anonymous"[^>]*><\/script>/,
+  )
+  expect(page).toContain('<aside class="ad-slot" aria-label="Advertisements">')
+  expect(page).toContain(">Advertisements</span>")
+  expect(page).toContain('class="adsbygoogle"')
+  expect(page).toContain('data-ad-client="ca-pub-6967466971667895"')
+  expect(page).toContain('data-ad-slot="2590420452"')
+  expect(page).toContain('data-ad-format="auto"')
+  expect(page).toContain('data-full-width-responsive="true"')
+  expect(page).toContain('href="https://s.conao3.com/en/privacy/">Privacy Policy</a>')
+  const policy = (await get("/")).headers.get("Content-Security-Policy") ?? ""
+  expect(policy).toContain(
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://static.cloudflareinsights.com/beacon.min.js/ https:",
+  )
+  expect(policy).not.toContain("strict-dynamic")
+})
+
+it("keeps AdSense and its relaxed policy off noindex pages", async () => {
+  for (const page of [
+    verifyPage("octocat", "ABCD-1234", "laptop", null, false),
+    errorPage(null, "Page not found", "There is nothing at this address."),
+  ]) {
+    expect(page.noindex).toBe(true)
+    const response = htmlResponse(page)
+    expect(response.headers.get("Content-Security-Policy")).toBe(CONTENT_POLICY)
+    const body = await response.text()
+    expect(body).toContain('name="robots" content="noindex"')
+    for (const marker of ["adsbygoogle", "ca-pub-", "google-adsense-account"])
+      expect(body).not.toContain(marker)
+  }
+  for (const path of ["/signin", "/cli/verify"]) {
+    const response = await get(path)
+    expect(response.status).toBe(303)
+    const body = await response.text()
+    expect(body).not.toContain("adsbygoogle")
+    expect(body).not.toContain("ca-pub-")
+  }
+  const missing = await get("/missing")
+  expect(missing.status).toBe(404)
+  expect(missing.headers.get("Content-Security-Policy")).toBe(CONTENT_POLICY)
+  const missingBody = await missing.text()
+  for (const marker of ["adsbygoogle", "ca-pub-", "google-adsense-account"])
+    expect(missingBody).not.toContain(marker)
 })
 
 it("keeps private URLs out of public discovery documents", async () => {

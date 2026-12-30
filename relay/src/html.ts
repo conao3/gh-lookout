@@ -42,6 +42,9 @@ export function html(strings: TemplateStringsArray, ...values: Part[]): Html {
   return new Html(out)
 }
 
+export const ADSENSE_CLIENT = "ca-pub-6967466971667895"
+export const ADSENSE_SLOT = "2590420452"
+
 export const SITE_NAME = "gh-lookout"
 export const SITE_DESCRIPTION =
   "Wait for GitHub Actions in your terminal with gh-lookout. Get CI results via webhooks or shared polling, even when several agents watch the same commit."
@@ -140,6 +143,14 @@ export function layout({
           </script>`
         }
       `
+  const adsense = noindex
+    ? null
+    : html`<meta name="google-adsense-account" content="${ADSENSE_CLIENT}" />
+        <script
+          async
+          src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${ADSENSE_CLIENT}"
+          crossorigin="anonymous"
+        ></script>`
   const user = login
     ? html`<span class="signed muted">${icon("github")} ${login}</span>
         <a class="signed btn" href="/account">Account</a>
@@ -160,7 +171,7 @@ export function layout({
         <link rel="icon" href="/favicon.ico" sizes="16x16 32x32" />
         <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
         <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-        ${indexing}
+        ${indexing}${adsense}
         <link rel="stylesheet" href="${stylePath}" />
         <script src="${scriptPath}" defer></script>
       </head>
@@ -207,6 +218,7 @@ export function layout({
                 <a href="https://s.conao3.com/en/contributions/">OSS contributions</a>
                 <a href="https://github.com/conao3">GitHub</a>
                 <a href="https://x.com/conao_3">X</a>
+                <a href="https://s.conao3.com/en/privacy/">Privacy Policy</a>
               </nav>
               <nav class="footer-links" aria-label="About gh-lookout">
                 <a href="https://s.conao3.com/blog/2026/abbc02">How gh-lookout works</a>
@@ -223,12 +235,12 @@ export function layout({
   return new HtmlPage(page.value, noindex)
 }
 
-const CONTENT_POLICY =
+export const CONTENT_POLICY =
   "default-src 'self'; img-src 'self' data:; form-action 'self' https://github.com; frame-ancestors 'none'; base-uri 'none'"
 
-// Only the public landing page uses Cloudflare's automatically injected analytics beacon.
+// Only the public landing page emits AdSense and allows Cloudflare's injected analytics beacon.
 const PUBLIC_POLICY =
-  CONTENT_POLICY + "; script-src 'self' https://static.cloudflareinsights.com/beacon.min.js/"
+  "default-src 'self'; object-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://static.cloudflareinsights.com/beacon.min.js/ https:; style-src 'self' 'unsafe-inline' https:; img-src 'self' data: https:; font-src 'self' data: https:; connect-src 'self' https:; frame-src https:; form-action 'self' https://github.com; frame-ancestors 'none'; base-uri 'none'"
 
 export function htmlResponse(
   page: HtmlPage,

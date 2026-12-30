@@ -1,4 +1,13 @@
-import { INSTALL_URL, SITE_NAME, arrowSvg, html, icon, layout } from "../html.ts"
+import {
+  ADSENSE_CLIENT,
+  ADSENSE_SLOT,
+  INSTALL_URL,
+  SITE_NAME,
+  arrowSvg,
+  html,
+  icon,
+  layout,
+} from "../html.ts"
 import { homeJsonLd } from "../seo.ts"
 
 export interface HomeSettings {
@@ -254,6 +263,18 @@ conao3/gh-lookout f5c4255 <span class="g">success</span>
         </div>
       </div>
     </section>
+
+    <aside class="ad-slot" aria-label="Advertisements">
+      <span class="ad-slot-label">Advertisements</span>
+      <ins
+        class="adsbygoogle"
+        style="display:block"
+        data-ad-client="${ADSENSE_CLIENT}"
+        data-ad-slot="${ADSENSE_SLOT}"
+        data-ad-format="auto"
+        data-full-width-responsive="true"
+      ></ins>
+    </aside>
   </div>`
   return layout({
     title: `Wait for GitHub Actions from your terminal | ${SITE_NAME}`,

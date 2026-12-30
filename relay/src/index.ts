@@ -36,7 +36,7 @@ import {
   waitQuery,
 } from "./lib.ts"
 import { OwnerCore, type WaitIdentity } from "./owner.ts"
-import { llmsTxt, robotsTxt, sitemapXml } from "./seo.ts"
+import { ADS_TXT, llmsTxt, robotsTxt, sitemapXml } from "./seo.ts"
 import {
   type Session,
   SESSION_SECONDS,
@@ -783,6 +783,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (path === "/style.css") return asset(STYLE, "text/css; charset=utf-8")
   if (path === "/app.js") return asset(SCRIPT, "text/javascript; charset=utf-8")
   if (path === "/robots.txt") return asset(robotsTxt(publicUrl), TEXT, DOCUMENT_CACHE)
+  if (path === "/ads.txt") return asset(ADS_TXT, TEXT, DOCUMENT_CACHE)
   if (path === "/sitemap.xml")
     return asset(sitemapXml(publicUrl), "application/xml; charset=utf-8", DOCUMENT_CACHE)
   if (path === "/llms.txt")

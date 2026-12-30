@@ -12,6 +12,8 @@ Disallow: /callback
 Disallow: /github
 Disallow: /sponsors`
 
+export const ADS_TXT = "google.com, pub-6967466971667895, DIRECT, f08c47fec0942fa0\n"
+
 export function robotsTxt(publicUrl: string): string {
   return `User-agent: *
 ${CRAWL_POLICY}

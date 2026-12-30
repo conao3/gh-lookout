@@ -182,6 +182,8 @@ form.inline { display: inline; margin: 0; }
 .footer-links { display: flex; flex-wrap: wrap; column-gap: 18px; row-gap: 6px; }
 .footer-links + .footer-links { margin-top: 8px; }
 .footer-links a { color: var(--fg); }
+.ad-slot { margin: 0; padding: 12px 16px 16px; min-height: 250px; overflow: hidden; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-muted); }
+.ad-slot-label { display: block; margin: 0 0 8px; font-size: 0.75rem; font-weight: 600; color: var(--fg-muted); }
 @media (max-width: 1100px) { .byline { display: none; } }
 main { padding-bottom: 64px; }
 
@@ -299,6 +301,11 @@ export const SCRIPT = `document.addEventListener("click", async (event) => {
     if (label) label.textContent = "Press Ctrl-C"
   }
 })
+if (document.querySelector(".adsbygoogle")) {
+  try {
+    (window.adsbygoogle = window.adsbygoogle || []).push({})
+  } catch {}
+}
 `
 
 // FNV-1a fingerprints are cache keys, not integrity checks.
